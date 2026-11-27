@@ -6,7 +6,7 @@ Blender enables every add-on in your preferences before it draws anything, so a
 pile of add-ons is time spent staring at nothing. LateLoader skips the slow ones
 during startup and loads them a moment later, once the window is already up.
 
-Measured on this machine, Blender 5.1, 68 add-ons enabled. Time from launching
+Earlier first-draw measurements on this machine, Blender 5.1, 68 add-ons enabled. Time from launching
 `blender.exe` to the first viewport draw — the moment you can actually see your
 scene:
 
@@ -17,9 +17,8 @@ scene:
 | 58 add-ons deferred | **2.42s** |
 | *(for scale)* Blender 5.1 with no add-ons at all | 1.75s |
 
-The deferred add-ons finish loading in the background about a second later —
-before the undeferred configuration would have drawn its first frame. Carrying
-all 68 add-ons costs 0.67s over a bare Blender, rather than 3.1s.
+These timings measure when the scene appears. Each deferred add-on still needs
+time on Blender's main thread to register.
 
 Measure this with a `SpaceView3D` draw handler, not by timing the process.
 LateLoader *moves* work off the critical path rather than removing it, so the
@@ -66,9 +65,10 @@ Set per add-on, stored in `<Blender config>/LateLoader.json`:
 | `background` | Skip startup, load automatically once the window is up. |
 | `manual` | Skip startup, load only when asked. |
 
-`background` is the one you want for most slow add-ons. The window appears
-without waiting for them and they finish loading a second or so later, long
-before you reach for a tool. Nothing is lost.
+`background` waits for a 3D viewport draw, gives you two seconds to start
+working, then loads one add-on at a time with half a second between
+registrations. In a workspace with no 3D viewport, the two seconds start on
+the first event-loop tick. Opening a project directly keeps the queue alive.
 
 `manual` is for add-ons you rarely touch in a given session — importers for
 formats you use monthly, for example. These stay unloaded until you ask.
@@ -172,11 +172,10 @@ until you press its load button.
 every add-on present and has no interactive user to load them on demand, so the
 hook does not install at all when `bpy.app.background` is true.
 
-**A deferred add-on's operators, panels and keymaps do not exist until it
-loads.** This is unavoidable — an unregistered add-on has registered nothing,
-so there is no way to trigger it and no hook to catch the attempt. It is also
-why `background` rather than true load-on-first-use is the right default: the
-gap is a second or two at the start of a session, not a missing feature.
+**A deferred add-on's operators, panels and keymaps become available when it
+loads.** A saved shortcut to a menu such as `HOPS_MT_MainMenu` can report a
+missing menu while its add-on is waiting. The manager's load button lets you
+bring a waiting add-on forward.
 
 **Load order is preserved.** Deferred add-ons are loaded in the order Blender
 would have enabled them, so add-ons that depend on each other still see the
@@ -210,9 +209,10 @@ policies set it defers nothing and only times what passes through, which is a
 
 ## Notes
 
-Background loading runs one add-on per event-loop tick rather than all at once,
-so the queue empties without freezing the window and a slow add-on costs one
-stutter instead of a stall.
+Automatic loading pauses while Blender reports that the interface is locked.
+A single slow registration can still interrupt viewport navigation for its
+full duration. The half-second gap gives Blender time for input and redraw
+before the next registration.
 
 Developed against Blender 5.1. The hook relies on `addon_utils.enable` being the
 function Blender's startup calls for each preference entry, which has been true

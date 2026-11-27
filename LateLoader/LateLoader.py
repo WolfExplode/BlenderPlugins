@@ -23,9 +23,8 @@ Policies, per add-on module name, stored in <Blender config>/LateLoader.json:
     background  skip during startup, load automatically once the window is up
     manual      skip during startup, load only when asked
 
-`background` is the useful default for slow add-ons: the window appears without
-waiting for them, and they finish loading a moment later, long before a human
-reaches for a tool. `manual` is for add-ons you rarely touch in a session.
+`background` gives the viewport time to draw before loading one add-on at a
+time. `manual` is for add-ons you rarely touch in a session.
 
 The same file also holds the manager's own state - the slow threshold, the view
 and the sort - so the window opens the way it was left rather than back at the
@@ -67,6 +66,8 @@ NEVER_DEFER = frozenset((
 # A measured register cost at or above this is worth deferring. The default for
 # the bulk action, and the threshold that flags a row as slow.
 SLOW_SECONDS = 0.05
+STARTUP_GRACE_SECONDS = 2.0
+BETWEEN_ADDONS_SECONDS = 0.5
 
 # Deferred module names in the order Blender would have enabled them, so that
 # add-ons which depend on each other still load in their original relative
@@ -77,6 +78,7 @@ _timings = {}
 _load_errors = {}
 _orig_enable = None
 _timings_dirty = False
+_viewport_drawn = False
 
 # None during a normal startup, where what to defer comes from the policies. A
 # set during a Reload Scripts, where it is exactly what was still waiting when
@@ -299,6 +301,7 @@ def _clear_stale():
     if session.drain is not None and bpy.app.timers.is_registered(session.drain):
         bpy.app.timers.unregister(session.drain)
     session.drain = None
+    _remove_draw_handler()
     _orig_enable = None
 
 
@@ -389,26 +392,55 @@ def load_now(module):
     return True, "Loaded %s in %s" % (module, format_seconds(elapsed))
 
 
+def _mark_viewport_drawn():
+    global _viewport_drawn
+    _viewport_drawn = True
+
+
+def _remove_draw_handler():
+    session = _session()
+    if getattr(session, "draw_handler", None) is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(session.draw_handler, 'WINDOW')
+        session.draw_handler = None
+
+
 def _drain_one():
-    """Timer: load a single background add-on per event-loop tick.
+    """Restore Blender's loader immediately, then pace automatic registrations."""
+    first_tick = _orig_enable is not None
+    if first_tick:
+        _restore_enable()
 
-    One per tick rather than all at once so the window stays responsive while
-    the queue empties, and so a slow add-on costs one stutter instead of a
-    freeze. Returns 0.0 to run again on the next tick, None to stop.
-    """
-    _restore_enable()
+    module = next((m for m in _pending if policy_for(m) == POLICY_BACKGROUND), None)
+    if module is None:
+        _remove_draw_handler()
+        if _timings_dirty:
+            write_config()
+        return None
 
-    for module in list(_pending):
-        if policy_for(module) == POLICY_BACKGROUND:
-            ok, message = load_now(module)
-            if not ok:
-                print("LateLoader: %s" % message)
-            return 0.0
+    wm = bpy.context.window_manager
+    session = _session()
+    if first_tick or getattr(session, "draw_handler", None) is not None:
+        viewports = [area for window in wm.windows if window.screen
+                     for area in window.screen.areas if area.type == 'VIEW_3D']
+        if viewports and not _viewport_drawn:
+            if first_tick:
+                session.draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+                    _mark_viewport_drawn, (), 'WINDOW', 'POST_PIXEL')
+                for area in viewports:
+                    area.tag_redraw()
+            return 0.1
+        _remove_draw_handler()
+        return STARTUP_GRACE_SECONDS
 
-    # Queue empty. Persist what this run measured, once.
-    if _timings_dirty:
-        write_config()
-    return None
+    if wm.is_interface_locked:
+        return BETWEEN_ADDONS_SECONDS
+    start = time.perf_counter()
+    ok, message = load_now(module)
+    if not ok:
+        print("LateLoader: %s" % message)
+    # Blender 5.1 schedules relative to the start of this callback. Include
+    # registration time so even a slow add-on leaves a gap after it finishes.
+    return (time.perf_counter() - start) + BETWEEN_ADDONS_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -1002,7 +1034,8 @@ def _install_hook():
 
     # Fires once the event loop is running, which is after the startup enable
     # loop has finished. Restores enable() and drains the background queue.
-    bpy.app.timers.register(_drain_one, first_interval=0.0)
+    # A .blend passed on the command line opens before the first timer tick.
+    bpy.app.timers.register(_drain_one, first_interval=0.0, persistent=True)
     session.drain = _drain_one
 
 

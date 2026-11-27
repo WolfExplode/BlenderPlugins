@@ -37,7 +37,13 @@ result = make_vertices_symmetric(bm, selected=unmatched)
 - `make_vertices_symmetric` updates coordinates in place and returns
   `SymmetryResult` flags for skipped centerline vertices, uneven selections,
   and overlapping selections. Omit `selected` to use the BMesh selection.
-- Both work in mesh-local X. The caller handles selection changes, mesh
+- `has_asymmetric_coordinates` checks an iterable of local XYZ positions
+  and returns as soon as it finds a position without a mirror. It accepts
+  stored shape-key coordinates directly.
+- `find_mirror_pairs` returns index pairs for mutual nearest mirrors across
+  local X. It omits unmatched positions so callers can reuse the remaining
+  pairs for shape-key comparisons.
+- Both BMesh functions work in mesh-local X. The caller handles selection changes, mesh
   updates, and undo as needed.
 
 ## Symmetrize weight paints

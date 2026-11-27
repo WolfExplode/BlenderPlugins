@@ -1,11 +1,18 @@
-"""Local-X BMesh symmetry functions for add-ons and scripts."""
+"""Local-X symmetry functions for add-ons and scripts."""
 
 from collections import defaultdict
+from operator import attrgetter
 from typing import NamedTuple
 
 from mathutils.kdtree import KDTree
 
-__all__ = ("find_asymmetric_vertices", "make_vertices_symmetric", "SymmetryResult")
+__all__ = (
+    "find_asymmetric_vertices",
+    "has_asymmetric_coordinates",
+    "find_mirror_pairs",
+    "make_vertices_symmetric",
+    "SymmetryResult",
+)
 
 
 CENTER_EPSILON = 1e-6
@@ -13,13 +20,17 @@ MATCH_DISTANCE = 1e-3
 
 
 def _mirror_x(co):
-    return (-co.x, co.y, co.z)
+    x, y, z = co
+    return (-x, y, z)
 
 
-def _spatial_index(vertices):
-    tree = KDTree(len(vertices))
-    for index, vertex in enumerate(vertices):
-        tree.insert(vertex.co, index)
+_vertex_coordinate = attrgetter("co")
+
+
+def _spatial_index(items, coordinate=_vertex_coordinate):
+    tree = KDTree(len(items))
+    for index, item in enumerate(items):
+        tree.insert(coordinate(item), index)
     tree.balance()
     return tree
 
@@ -41,40 +52,86 @@ def find_asymmetric_vertices(vertices, *, match_distance=MATCH_DISTANCE, center_
     reiterable collection of BMVerts. Consume the result before editing
     geometry. Distances must be positive and are measured in local units.
     """
+    yield from _find_asymmetric(
+        vertices, _vertex_coordinate, attrgetter("hide"), match_distance, center_epsilon
+    )
+
+
+def has_asymmetric_coordinates(coordinates, *, match_distance=MATCH_DISTANCE, center_epsilon=CENTER_EPSILON):
+    """Return whether any local XYZ position lacks a mirror across X.
+
+    Coordinates may be an iterable of XYZ triples, including array rows.
+    Centerline positions are skipped. Distances use a strict upper bound
+    in local units, as in Find Asymmetric.
+    """
+    unmatched = _find_asymmetric(
+        coordinates, _identity, None, match_distance, center_epsilon
+    )
+    return next(unmatched, None) is not None
+
+
+def find_mirror_pairs(coordinates, *, match_distance=MATCH_DISTANCE):
+    """Return index pairs whose positions are mutual nearest mirrors in local X.
+
+    Each pair occurs once. Unmatched positions are omitted. Centerline
+    positions can pair with themselves.
+    """
+    positions = [tuple(coordinate) for coordinate in coordinates]
+    if not positions:
+        return []
+    tree = _spatial_index(positions, _identity)
+    partners = []
+    for position in positions:
+        _, index, distance = tree.find(_mirror_x(position))
+        partners.append(index if distance < match_distance else -1)
+    return [(i, j) for i, j in enumerate(partners) if i <= j and partners[j] == i]
+
+
+def _identity(coordinate):
+    return coordinate
+
+
+def _find_asymmetric(items, coordinate, hidden, match_distance, center_epsilon):
     negative, positive = [], []
-    for vertex in vertices:
-        x = vertex.co.x
+    for item in items:
+        x = float(coordinate(item)[0])
         if x <= 0:
-            negative.append(vertex)
+            negative.append(item)
         if x >= 0:
-            positive.append(vertex)
+            positive.append(item)
 
     # Reflection preserves distance. A successful query proves that both
     # endpoints have a match, including when several vertices overlap.
     matched = bytearray(len(negative))
     negative_tree = None
-    for vertex in positive:
-        if vertex.hide or vertex.co.x < center_epsilon:
+    for item in positive:
+        if hidden is not None and hidden(item):
+            continue
+        position = coordinate(item)
+        if float(position[0]) < center_epsilon:
             continue
         if negative:
             if negative_tree is None:
-                negative_tree = _spatial_index(negative)
-            _, index, distance = negative_tree.find(_mirror_x(vertex.co))
+                negative_tree = _spatial_index(negative, coordinate)
+            _, index, distance = negative_tree.find(_mirror_x(position))
             if distance < match_distance:
                 matched[index] = 1
                 continue
-        yield vertex
+        yield item
 
     positive_tree = None
-    for index, vertex in enumerate(negative):
-        if matched[index] or vertex.hide or vertex.co.x > -center_epsilon:
+    for index, item in enumerate(negative):
+        if matched[index] or (hidden is not None and hidden(item)):
+            continue
+        position = coordinate(item)
+        if float(position[0]) > -center_epsilon:
             continue
         if positive:
             if positive_tree is None:
-                positive_tree = _spatial_index(positive)
-            if positive_tree.find(_mirror_x(vertex.co))[2] < match_distance:
+                positive_tree = _spatial_index(positive, coordinate)
+            if positive_tree.find(_mirror_x(position))[2] < match_distance:
                 continue
-        yield vertex
+        yield item
 
 
 def _pair_selected(positive, negative):
