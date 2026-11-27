@@ -17,6 +17,29 @@ In Edit Mode, use **Mesh → Symmetrize Plus** or the **F3** search for these to
 
 These commands were inspired by Sergey Sharybin's symmetry tools in Amaranth.
 
+## Python API
+
+Import the functions from the installed add-on's `symmetry` module. The
+example uses the repository folder's package name. Use the actual installed
+package name if it differs. The functions can be called without enabling
+the add-on's operators.
+
+```python
+from Symmetrize_Plus.symmetry import find_asymmetric_vertices, make_vertices_symmetric
+
+# bm is a BMesh supplied by the caller.
+unmatched = list(find_asymmetric_vertices(bm.verts, match_distance=0.001))
+result = make_vertices_symmetric(bm, selected=unmatched)
+```
+
+- `find_asymmetric_vertices` yields visible vertices that lack an opposite-side
+  match within the distance threshold. Hidden vertices can serve as references.
+- `make_vertices_symmetric` updates coordinates in place and returns
+  `SymmetryResult` flags for skipped centerline vertices, uneven selections,
+  and overlapping selections. Omit `selected` to use the BMesh selection.
+- Both work in mesh-local X. The caller handles selection changes, mesh
+  updates, and undo as needed.
+
 ## Symmetrize weight paints
 
 https://github.com/user-attachments/assets/b8f7a2f3-0156-4679-845f-4998d819a115
