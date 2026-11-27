@@ -1,6 +1,5 @@
 """Local-X symmetry functions for add-ons and scripts."""
 
-from collections import defaultdict
 from operator import attrgetter
 from typing import NamedTuple
 
@@ -17,6 +16,7 @@ __all__ = (
 
 CENTER_EPSILON = 1e-6
 MATCH_DISTANCE = 1e-3
+REPAIR_DISTANCE = 0.01
 
 
 def _mirror_x(co):
@@ -70,8 +70,8 @@ def has_asymmetric_coordinates(coordinates, *, match_distance=MATCH_DISTANCE, ce
     return next(unmatched, None) is not None
 
 
-def find_mirror_pairs(coordinates, *, match_distance=MATCH_DISTANCE):
-    """Return index pairs whose positions are mutual nearest mirrors in local X.
+def find_mirror_pairs(coordinates, *, match_distance=MATCH_DISTANCE, axis=0):
+    """Return index pairs whose positions are mutual nearest mirrors on the given local axis.
 
     Each pair occurs once. Unmatched positions are omitted. Centerline
     positions can pair with themselves.
@@ -82,7 +82,9 @@ def find_mirror_pairs(coordinates, *, match_distance=MATCH_DISTANCE):
     tree = _spatial_index(positions, _identity)
     partners = []
     for position in positions:
-        _, index, distance = tree.find(_mirror_x(position))
+        reflected = list(position)
+        reflected[axis] *= -1
+        _, index, distance = tree.find(reflected)
         partners.append(index if distance < match_distance else -1)
     return [(i, j) for i, j in enumerate(partners) if i <= j and partners[j] == i]
 
@@ -134,55 +136,26 @@ def _find_asymmetric(items, coordinate, hidden, match_distance, center_epsilon):
         yield item
 
 
-def _pair_selected(positive, negative):
-    # A stack per position preserves mesh order for coincident candidates.
-    available = defaultdict(list)
-    for index in reversed(range(len(negative))):
-        available[tuple(negative[index].co)].append(index)
-
-    tree = None
-    for vertex in positive:
-        if not available:
-            break
-        reflected = _mirror_x(vertex.co)
-        position = reflected
-        if position not in available:
-            # KDTree is immutable. Drop consumed positions when half the
-            # index is stale, keeping rebuild costs geometric.
-            if tree is None or 2 * len(available) <= len(positions):
-                positions = list(available)
-                tree = KDTree(len(positions))
-                for index, co in enumerate(positions):
-                    tree.insert(co, index)
-                tree.balance()
-
-            count = min(2, len(positions))
-            while True:
-                neighbors = tree.find_n(reflected, count)
-                live = [(distance, available[co][-1], co)
-                        for _, index, distance in neighbors
-                        if (co := positions[index]) in available]
-                if live:
-                    nearest = min(item[0] for item in live)
-                    # Include nearby float-distance ties before applying the
-                    # original squared-distance and mesh-order tie breakers.
-                    limit = nearest * (1 + 1e-6)
-                    if count == len(positions) or neighbors[-1][2] > limit:
-                        reference = vertex.co.copy()
-                        reference.x = -reference.x
-                        _, _, position = min(
-                            ((negative[i].co - reference).length_squared, i, co)
-                            for distance, i, co in live if distance <= limit
-                        )
-                        break
-                count = min(count * 2, len(positions))
-
-        bucket = available[position]
-        target = bucket.pop()
-        if not bucket:
-            del available[position]
-        negative[target].co = reflected
-        yield target
+def _pair_selected(positive, negative, repair_distance):
+    if not positive or not negative:
+        return
+    tree = _spatial_index(negative)
+    used = set()
+    for source in positive:
+        reflected = _mirror_x(source.co)
+        _, index, distance = tree.find(reflected)
+        if distance > repair_distance:
+            continue
+        # Resolve coincident candidates by mesh order. Search the full repair
+        # radius only when an earlier source already claimed the nearest point.
+        radius = repair_distance if index in used else min(repair_distance, distance + 1e-7)
+        candidates = ((d, i) for _, i, d in tree.find_range(reflected, radius + 1e-9)
+                      if i not in used and d <= repair_distance)
+        match = min(candidates, default=None)
+        if match is not None:
+            _, index = match
+            used.add(index)
+            yield source, negative[index]
 
 
 class SymmetryResult(NamedTuple):
@@ -193,13 +166,15 @@ class SymmetryResult(NamedTuple):
     overlapping_selection: bool
 
 
-def make_vertices_symmetric(bm, selected=None, *, center_epsilon=CENTER_EPSILON):
+def make_vertices_symmetric(bm, selected=None, *, center_epsilon=CENTER_EPSILON,
+                            repair_distance=REPAIR_DISTANCE, unmatched=None):
     """Mirror visible selected BMVerts in place and return a SymmetryResult.
 
     Pass an iterable of distinct BMVerts from bm, or omit it to use the
     BMesh selection. Positive X is authoritative for pairs in the selection.
-    Unpaired vertices use the nearest geometry around their reflected
-    positions. The caller owns the BMesh and handles mesh updates and undo.
+    Unpaired vertices may use an unselected opposite-side reference within
+    repair_distance. Supply a list as unmatched to collect skipped vertices.
+    The caller owns the BMesh and handles mesh updates and undo.
     """
     if selected is None:
         selected = (vertex for vertex in bm.verts if vertex.select)
@@ -213,25 +188,27 @@ def make_vertices_symmetric(bm, selected=None, *, center_epsilon=CENTER_EPSILON)
         overlapping_selection=_has_duplicate_positions(positive) or _has_duplicate_positions(negative),
     )
 
-    # Keep +X positions for pairs selected on both sides.
-    if positive and negative:
-        paired = set(_pair_selected(positive, negative))
-        if len(positive) >= len(negative):
-            unmatched = positive[len(paired):]
-        else:
-            unmatched = [v for i, v in enumerate(negative) if i not in paired]
-    else:
-        unmatched = positive or negative
+    remaining = set(selected)
+    for source, target in _pair_selected(positive, negative, repair_distance):
+        target.co = _mirror_x(source.co)
+        remaining.difference_update((source, target))
 
-    # Keep the original snapshot and self-exclusion for leftover vertices.
-    if unmatched:
-        vertices = list(bm.verts)
-        tree = _spatial_index(vertices)
-        for vertex in unmatched:
-            for _co, index, _distance in tree.find_n(_mirror_x(vertex.co), 2):
-                target = vertices[index]
-                if target != vertex:
-                    vertex.co = _mirror_x(target.co)
-                    break
-
+    # A leftover selection can read an unselected reference, including hidden
+    # geometry. Never use a moved target or another vertex on the same side.
+    selected_set = set(selected)
+    for side, sign in ((positive, 1), (negative, -1)):
+        pending = [v for v in side if v in remaining]
+        if not pending:
+            continue
+        references = [v for v in bm.verts if v not in selected_set
+                      and sign * v.co.x < -center_epsilon]
+        tree = _spatial_index(references) if references else None
+        for vertex in pending:
+            if tree is not None:
+                coordinate, _, distance = tree.find(_mirror_x(vertex.co))
+                if distance <= repair_distance:
+                    vertex.co = _mirror_x(coordinate)
+                    continue
+            if unmatched is not None:
+                unmatched.append(vertex)
     return result

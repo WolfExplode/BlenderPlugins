@@ -1,14 +1,19 @@
 bl_info = {
     "name": "Symmetrize Plus",
     "author": "WXP",
-    "version": (0, 1, 7),
+    "version": (0, 1, 8),
     "blender": (4, 0, 0),
     "location": "Edit Mesh / Sculpt / Weight Paint: hotkey is Alt+X",
     "description": "symmetrize with flick gizmo",
     "category": "Mesh",
 }
 
+import json
 import time
+from contextlib import contextmanager
+from itertools import chain
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import bpy
 import bmesh
@@ -32,6 +37,7 @@ from bpy_extras.view3d_utils import (
 )
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
+from mathutils.kdtree import KDTree
 
 if __package__:
     from . import symmetry_tools
@@ -80,6 +86,18 @@ NORMAL_COLOR = (0.5, 0.5, 1)
 UNIFORM_SHADER = 'POINT_UNIFORM_COLOR' if bpy.app.version >= (4, 5, 0) else 'UNIFORM_COLOR'
 FLICK_DISTANCE_DEFAULT = 75
 
+SHAPE_KEY_SETTINGS = ('snap_shape_key_center', 'shape_key_center_distance', 'exclude_vertex_group')
+OPERATION_SETTINGS = {
+    'EDIT_MESH': (
+        'partial', 'remove', 'shape_keys', 'remove_redundant_center', 'redundant_threshold',
+        'mirror_custom_normals', 'custom_normal_method', 'fix_center', 'fix_center_method',
+        'clear_sharps', 'mirror_vertex_groups', 'offset_uvs', 'uv_offset', 'keep_affected_selected',
+        *SHAPE_KEY_SETTINGS,
+    ),
+    'SCULPT': SHAPE_KEY_SETTINGS,
+    'PAINT_WEIGHT': ('use_topology', 'mirror_paired_bones', 'flick_direction'),
+}
+
 # flash draw state (set by symmetrize, read by draw operator)
 _flash_draw = {'indices': [], 'custom_normals': False, 'remove': False}
 
@@ -97,6 +115,59 @@ def _pref(name, default):
 
 def _hud_scale(context):
     return context.preferences.system.ui_scale * _pref('modal_hud_scale', 1.0)
+
+
+def _operation_settings_path(mode, *, create=False):
+    directory = bpy.utils.user_resource('CONFIG', path='symmetrize_plus', create=create)
+    if not directory:
+        raise OSError("Blender user configuration directory is unavailable")
+    return Path(directory) / f"{mode.lower()}.json"
+
+
+def _restore_operation_settings(op, mode):
+    try:
+        settings = json.loads(_operation_settings_path(mode).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+
+    restored = set()
+    for name in ('axis', 'direction', 'threshold', *OPERATION_SETTINGS[mode]):
+        if op.properties.is_property_set(name):
+            if name in settings:
+                restored.add(name)
+            continue
+        # Blender can carry implicit last-used values over from a different mode.
+        if op.properties.is_property_set(name, ghost=False):
+            op.properties.property_unset(name)
+        if name not in settings:
+            continue
+        try:
+            setattr(op, name, settings[name])
+            restored.add(name)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return {'axis', 'direction'} <= restored
+
+
+def _save_operation_settings(op, mode):
+    settings = {name: getattr(op, name) for name in ('axis', 'direction', 'threshold', *OPERATION_SETTINGS[mode])}
+    if mode == 'EDIT_MESH':
+        settings['uv_offset'] = tuple(settings['uv_offset'])
+        if settings['shape_keys']:
+            settings['remove'] = False
+
+    path = _operation_settings_path(mode, create=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(settings, stream, indent=2)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 # --- status bar (MESHmachine) -------------------------------------------------
@@ -179,6 +250,7 @@ def _draw_symmetrize_status(op):
             _draw_status_item(row, key='RMB', text='Cancel')
             if op.can_shape_keys:
                 _draw_status_item(row, active=op.shape_keys, key='K', text='Shape Keys', gap=10)
+                _draw_status_item(row, active=op.snap_shape_key_center, key='C', text='Snap Centerline', gap=2)
             return
 
         row.label(text='Symmetrize')
@@ -189,8 +261,10 @@ def _draw_symmetrize_status(op):
         _draw_status_item(row, active=op.partial, key='S', text='Selected only', gap=10)
         _draw_status_item(row, active=op.remove and not (op.is_shift or op.is_ctrl), key='X', text='Remove', gap=2)
 
-        if op.can_shape_keys:
+        if op.can_shape_keys or op.shape_keys:
             _draw_status_item(row, active=op.shape_keys, key='K', text='Shape Keys', gap=10)
+            if op.shape_keys:
+                _draw_status_item(row, active=op.snap_shape_key_center, key='C', text='Snap Centerline', gap=2)
 
         if not op.remove and not op.shape_keys:
             row.separator(factor=2)
@@ -384,20 +458,6 @@ def _get_flick_direction(op, context, locked_axes):
     return max(axes_2d.items(), key=lambda item: influence(item[1]))[0]
 
 
-def _negate_string(floatstring):
-    if floatstring.startswith("-"):
-        return floatstring[1:]
-    return "-" + floatstring
-
-
-def _loop_index_update(bm):
-    lidx = 0
-    for face in bm.faces:
-        for loop in face.loops:
-            loop.index = lidx
-            lidx += 1
-
-
 _LATERAL_VG_SUFFIXES = (
     ('.L', '.R'), ('.R', '.L'),
     ('_L', '_R'), ('_R', '_L'),
@@ -452,78 +512,91 @@ def _vg_weights_snapshot(obj, vg):
 
 def _apply_vg_snapshot(vg, mesh, snapshot):
     """Replace all weights in vg with those from snapshot."""
-    vg.remove([v.index for v in mesh.vertices])
-    for vi, w in snapshot.items():
-        if w > 0.0:
-            vg.add([vi], w, 'REPLACE')
-
-
-def _apply_vg_snapshot_to_verts(vg, snapshot, vert_indices):
-    """Restore snapshot weights on vert_indices only (0 = remove)."""
-    if not vert_indices:
-        return
-    vg.remove(list(vert_indices))
-    for vi in vert_indices:
-        w = snapshot.get(vi, 0.0)
-        if w > 0.0:
-            vg.add([vi], w, 'REPLACE')
-
-
-def _source_side_vert_indices(mesh, symdir, axis, threshold):
-    """Vert indices on the symmetrize source side (+ center), matching edit-mode sides."""
-    ai = {'X': 0, 'Y': 1, 'Z': 2}[axis]
-    indices = []
-    for v in mesh.vertices:
-        c = v.co[ai]
-        if -threshold < c < threshold:
-            indices.append(v.index)
-        elif symdir == 'POSITIVE':
-            if c > 0:
-                indices.append(v.index)
-        elif c < 0:
-            indices.append(v.index)
-    return indices
+    vg.remove(list(range(len(mesh.vertices))))
+    for index, weight in snapshot.items():
+        vg.add([index], weight, 'REPLACE')
 
 
 def _vertex_group_mirror_op(use_topology):
     """Same as Object Data > Vertex Groups specials menu mirror entries."""
-    bpy.ops.object.vertex_group_mirror(
+    result = bpy.ops.object.vertex_group_mirror(
         mirror_weights=True,
         flip_group_names=False,
         all_groups=False,
         use_topology=use_topology,
     )
+    if 'FINISHED' not in result:
+        raise RuntimeError("Blender could not mirror the active vertex group")
+
+
+def _paint_mask_indices(mesh):
+    if mesh.use_paint_mask:
+        return {i for face in mesh.polygons if face.select for i in face.vertices}
+    if mesh.use_paint_mask_vertex:
+        return {v.index for v in mesh.vertices if v.select}
+    return None
+
+
+@contextmanager
+def _weight_destinations(mesh, indices):
+    # Blender 4.0 honors a vertex mask for one-way mirroring. Convert the
+    # input to that form temporarily, including a mask painted on faces.
+    vertex_mask, face_mask = mesh.use_paint_mask_vertex, mesh.use_paint_mask
+    selected = [v.select for v in mesh.vertices]
+    faces = [face.select for face in mesh.polygons] if face_mask else ()
+    try:
+        if not vertex_mask:
+            mesh.use_paint_mask_vertex = True
+        for v in mesh.vertices:
+            v.select = v.index in indices
+        yield
+    finally:
+        if not vertex_mask:
+            mesh.use_paint_mask_vertex = False
+        if face_mask:
+            mesh.use_paint_mask = True
+            for face, state in zip(mesh.polygons, faces):
+                face.select = state
+        for v, state in zip(mesh.vertices, selected):
+            v.select = state
 
 
 def _mirror_vg_to_paired(obj, source_vg, dest_vg, use_topology):
-    """Mirror source group via Blender op, restore source, write result onto dest."""
+    """Copy source assignments to the destination, then mirror the destination in place."""
     mesh = obj.data
     orig_active = obj.vertex_groups.active_index
-    obj.vertex_groups.active_index = source_vg.index
+    before = _vg_weights_snapshot(obj, dest_vg)
     try:
-        before = _vg_weights_snapshot(obj, source_vg)
-        _vertex_group_mirror_op(use_topology)
-        mirrored = _vg_weights_snapshot(obj, source_vg)
-        _apply_vg_snapshot(source_vg, mesh, before)
-        _apply_vg_snapshot(dest_vg, mesh, mirrored)
+        obj.vertex_groups.active_index = dest_vg.index
+        _apply_vg_snapshot(dest_vg, mesh, _vg_weights_snapshot(obj, source_vg))
+        mask = _paint_mask_indices(mesh)
+        if mask is None:
+            _vertex_group_mirror_op(use_topology)
+        else:
+            with _weight_destinations(mesh, mask):
+                _vertex_group_mirror_op(use_topology)
+            # The destination was seeded with the source so Blender could use
+            # its topology map. Restore destination assignments outside the mask.
+            unselected = [v.index for v in mesh.vertices if v.index not in mask]
+            dest_vg.remove(unselected)
+            for index in unselected:
+                if index in before:
+                    dest_vg.add([index], before[index], 'REPLACE')
+    except Exception:
+        _apply_vg_snapshot(dest_vg, mesh, before)
+        raise
     finally:
-        if 0 <= orig_active < len(obj.vertex_groups):
-            obj.vertex_groups.active_index = orig_active
+        obj.vertex_groups.active_index = orig_active
 
 
-def _mirror_vg_directional(obj, vg, use_topology, symdir, axis, threshold):
-    """Mirror active group; keep pre-mirror weights on source side (edit-mode symmetrize style)."""
+def _mirror_vg_directional(obj, use_topology, symdir, threshold):
     mesh = obj.data
-    orig_active = obj.vertex_groups.active_index
-    obj.vertex_groups.active_index = vg.index
-    try:
-        before = _vg_weights_snapshot(obj, vg)
+    mask = _paint_mask_indices(mesh)
+    sign = 1 if symdir == 'POSITIVE' else -1
+    dest = {v.index for v in mesh.vertices if sign * v.co.x < 0
+            and abs(v.co.x) >= threshold and (mask is None or v.index in mask)}
+    with _weight_destinations(mesh, dest):
         _vertex_group_mirror_op(use_topology)
-        source_verts = _source_side_vert_indices(mesh, symdir, axis, threshold)
-        _apply_vg_snapshot_to_verts(vg, before, source_verts)
-    finally:
-        if 0 <= orig_active < len(obj.vertex_groups):
-            obj.vertex_groups.active_index = orig_active
 
 
 def _add_vgroup(obj, name, vert_ids, weight=1.0):
@@ -548,61 +621,131 @@ def _add_normal_transfer_mod(obj, source, vgroup_name):
     return mod
 
 
-def _normal_clear(obj, limit=False):
-    bpy.ops.object.mode_set(mode='OBJECT')
-    mesh = obj.data
-
-    if bpy.app.version < (4, 1, 0):
-        mesh.calc_normals_split()
-
-    loop_normals = [loop.normal.copy() for loop in mesh.loops]
-
-    bm = bmesh.new()
-    bm.from_mesh(mesh)
-    bm.verts.ensure_lookup_table()
-    verts = [v for v in bm.verts if v.select]
-    faces = [f for f in bm.faces if f.select]
-
-    for v in verts:
-        for loop in v.link_loops:
-            if not limit or loop.face in faces:
-                loop_normals[loop.index] = Vector()
-
-    mesh.normals_split_custom_set(loop_normals)
-
-    if bpy.app.version < (4, 1, 0):
-        mesh.use_auto_smooth = True
-
-    bpy.ops.object.mode_set(mode='EDIT')
-
-
-def _normal_transfer_from_obj(active, source, vert_ids, clear_sharps=True):
-    bpy.ops.object.mode_set(mode='OBJECT')
-    vgroup = _add_vgroup(active, "SymmetrizePlusNormalXfer", vert_ids)
-    mod = _add_normal_transfer_mod(active, source, vgroup.name)
-    bpy.ops.object.modifier_apply(modifier=mod.name)
-    if vg := active.vertex_groups.get(vgroup.name):
-        active.vertex_groups.remove(vg)
-    bpy.ops.object.mode_set(mode='EDIT')
-
-    mode = tuple(bpy.context.scene.tool_settings.mesh_select_mode)
-    if mode != (True, False, False):
-        bpy.ops.mesh.select_mode(use_extend=False, use_expand=False, type='VERT')
-
-    bpy.ops.mesh.loop_multi_select(ring=False)
-
-    if clear_sharps:
-        bpy.ops.mesh.mark_sharp(clear=True)
-
-    bpy.ops.mesh.select_all(action='DESELECT')
-
-    if mode != (True, False, False):
-        bpy.context.scene.tool_settings.mesh_select_mode = mode
+def _normal_transfer_from_obj(active, source, vert_ids):
+    active_index = active.vertex_groups.active_index
+    group = _add_vgroup(active, "SymmetrizePlusNormalXfer", vert_ids)
+    group_name = group.name
+    try:
+        mod = _add_normal_transfer_mod(active, source, group_name)
+        name = mod.name
+        try:
+            if 'FINISHED' not in bpy.ops.object.modifier_apply(modifier=name):
+                raise RuntimeError("Blender could not apply the seam normal transfer")
+        finally:
+            if leftover := active.modifiers.get(name):
+                active.modifiers.remove(leftover)
+    finally:
+        if leftover_group := active.vertex_groups.get(group_name):
+            active.vertex_groups.remove(leftover_group)
+        if active_index >= 0:
+            active.vertex_groups.active_index = active_index
 
 
 # --- MESHmachine symmetrize core (ported) -------------------------------------
 
+def _excluded_vertices(bm, obj, group_name):
+    group = obj.vertex_groups.get(group_name) if group_name else None
+    deform = bm.verts.layers.deform.active
+    if group is None or deform is None:
+        return set()
+    group_index = group.index
+    return {vert for vert in bm.verts if vert[deform].get(group_index) is not None}
+
+
+def _select_affected_vertices(context, bm, vertices):
+    visible = [vert for vert in vertices if not vert.hide]
+    if not visible:
+        return
+
+    if context.tool_settings.mesh_select_mode[:] != (True, False, False):
+        bpy.ops.mesh.select_mode(type='VERT')
+    for element in chain(bm.faces, bm.edges, bm.verts):
+        element.select = False
+    bm.select_history.clear()
+    for vert in visible:
+        vert.select = True
+    bm.select_flush_mode()
+
+
+def _symmetrize_region(bm, excluded, direction, threshold, partial):
+    # Deleting a vertex also deletes its incident topology, even when that
+    # topology wasn't passed to the operator. Keep the whole group boundary.
+    protected = excluded.copy()
+    for vert in excluded:
+        protected.update(edge.other_vert(vert) for edge in vert.link_edges)
+        protected.update(neighbor for face in vert.link_faces for neighbor in face.verts)
+
+    geometry = [vert for vert in bm.verts if vert not in protected and (vert.select or not partial)]
+    eligible = set(geometry)
+    geometry.extend(edge for edge in bm.edges if all(vert in eligible for vert in edge.verts)
+                    and (edge.select or not partial))
+    geometry.extend(face for face in bm.faces if all(vert in eligible for vert in face.verts)
+                    and (face.select or not partial))
+    if not geometry:
+        return (), (), ()
+
+    side, axis = direction.split('_')
+    bmesh_direction = ('-' if side == 'NEGATIVE' else '') + axis
+    result = bmesh.ops.symmetrize(bm, input=geometry, direction=bmesh_direction, dist=threshold)
+    verts, edges, faces = [], [], []
+    for elem in result['geom']:
+        elem.select = partial
+        if isinstance(elem, bmesh.types.BMVert):
+            verts.append(elem)
+        elif isinstance(elem, bmesh.types.BMEdge):
+            edges.append(elem)
+        else:
+            faces.append(elem)
+    return verts, edges, faces
+
+
+@contextmanager
+def _active_object_mode(obj):
+    # Mesh RNA and modifier application require Object Mode. Restore the
+    # original multi-object Edit Mode membership after writing custom normals.
+    context = bpy.context
+    editing = list(context.objects_in_mode)
+    selected = list(context.selected_objects)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        for other in selected:
+            if other != obj:
+                other.select_set(False)
+        yield
+    finally:
+        if obj.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for other in editing:
+            other.select_set(True)
+        bpy.ops.object.mode_set(mode='EDIT')
+        for other in selected:
+            if other not in editing:
+                other.select_set(True)
+
+
 def symmetrize_mesh(obj, data):
+    bm = bmesh.from_edit_mesh(obj.data)
+    excluded = _excluded_vertices(bm, obj, data.get('exclude_vertex_group', ''))
+    is_normal_mirror = data['mirror_custom_normals'] and not (data['remove'] or data['partial'])
+    fix_center = is_normal_mirror and data['fix_center'] and not excluded
+    source = None
+    try:
+        if fix_center and data['fix_center_method'] == 'TRANSFER':
+            obj.update_from_editmode()
+            source = bpy.data.objects.new("SymmetrizePlusNormalSource", obj.data.copy())
+            source.matrix_world = obj.matrix_world
+            if bpy.app.version < (4, 1, 0):
+                source.data.use_auto_smooth = True
+        return _symmetrize_mesh_region(obj, bm, excluded, data, is_normal_mirror, fix_center, source)
+    finally:
+        if source:
+            source_mesh = source.data
+            bpy.data.objects.remove(source, do_unlink=True)
+            if not source_mesh.users:
+                bpy.data.meshes.remove(source_mesh)
+
+
+def _symmetrize_mesh_region(obj, bm, excluded, data, is_normal_mirror, fix_center, normal_source_obj):
     direction = data['direction']
     threshold = data['threshold']
     partial = data['partial']
@@ -611,308 +754,117 @@ def symmetrize_mesh(obj, data):
     redundant_threshold = data['redundant_threshold']
     uv_offset = data['uv_offset']
     mirror_vertex_groups = data['mirror_vertex_groups']
-    mirror_custom_normals = data['mirror_custom_normals']
     custom_normal_method = data['custom_normal_method']
-    fix_center = data['fix_center']
     fix_center_method = data['fix_center_method']
     clear_sharps = data['clear_sharps']
 
     symdir, axis = direction.split('_')
+    verts, edges, faces = _symmetrize_region(bm, excluded, direction, threshold, partial)
+    if not verts:
+        return dict(original=[], mirror=[], center=[], custom_normal=False)
+    axis_index = "XYZ".index(axis)
+    sign = 1 if symdir == 'POSITIVE' else -1
+    original, mirror, center = [], [], []
+    for vert in verts:
+        side = sign * vert.co[axis_index]
+        if abs(side) < threshold or side == 0:
+            vert.co[axis_index] = 0
+            center.append(vert)
+        elif side > 0:
+            original.append(vert)
+        else:
+            mirror.append(vert)
 
-    def offset_mirrored_uvs(bm, sides, offset):
-        mirrored_vert_indices = sides[1]
-        mirrored_faces = {f for v in bm.verts if v.index in mirrored_vert_indices for f in v.link_faces}
-        if mirrored_faces:
-            layers = bm.loops.layers.uv
-            for face in mirrored_faces:
+    if obj.data.uv_layers and (uv_offset.x or uv_offset.y):
+        mirrored = set(mirror)
+        layers = list(bm.loops.layers.uv.values())
+        for face in faces:
+            if any(vert in mirrored for vert in face.verts):
                 for loop in face.loops:
                     for layer in layers:
-                        loop[layer].uv += offset
+                        loop[layer].uv += uv_offset
 
-    def sort_verts_into_sides():
-        original = []
-        mirror = []
-        center = []
-        verts = [v for v in bm.verts if v.select] if partial else bm.verts
+    if not is_normal_mirror:
+        deform = bm.verts.layers.deform.active
+        if deform and not mirror_vertex_groups:
+            for vert in mirror + center:
+                vert[deform].clear()
+        if remove:
+            bmesh.ops.delete(bm, geom=mirror, context='VERTS')
+        elif remove_redundant_center:
+            bm.normal_update()
+            seam = set(center)
+            redundant = [edge for edge in edges if edge.is_manifold
+                         and all(v in seam for v in edge.verts)
+                         and round(edge.calc_face_angle(), 5) <= redundant_threshold]
+            if redundant:
+                bmesh.ops.dissolve_edges(bm, edges=redundant, use_verts=not excluded and not partial,
+                                         use_face_split=False)
 
-        for v in verts:
-            if axis == "X":
-                if -threshold < v.co[0] < threshold:
-                    v.co[0] = 0
-                if symdir == "POSITIVE":
-                    if v.co[0] == 0:
-                        center.append(v.index)
-                    elif v.co[0] > 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-                elif symdir == "NEGATIVE":
-                    if v.co[0] == 0:
-                        center.append(v.index)
-                    elif v.co[0] < 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-
-            if axis == "Y":
-                if -threshold < v.co[1] < threshold:
-                    v.co[1] = 0
-                if symdir == "POSITIVE":
-                    if v.co[1] == 0:
-                        center.append(v.index)
-                    elif v.co[1] > 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-                elif symdir == "NEGATIVE":
-                    if v.co[1] == 0:
-                        center.append(v.index)
-                    elif v.co[1] < 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-
-            if axis == "Z":
-                if -threshold < v.co[2] < threshold:
-                    v.co[2] = 0
-                if symdir == "POSITIVE":
-                    if v.co[2] == 0:
-                        center.append(v.index)
-                    elif v.co[2] > 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-                elif symdir == "NEGATIVE":
-                    if v.co[2] == 0:
-                        center.append(v.index)
-                    elif v.co[2] < 0:
-                        original.append(v.index)
-                    else:
-                        mirror.append(v.index)
-
-            v.select = False
-        bm.select_flush(False)
-
-        if len(original) != len(mirror):
-            print("Symmetrize Plus: WARNING, uneven vertex list sizes!")
-
-        return (original, mirror, center), axis
-
-    def get_mirror_verts_via_index(original, mirror, center):
-        mirror_verts = {}
-        for vm, vp in zip(mirror, original):
-            mirror_verts[vp] = vm
-        for vz in center:
-            mirror_verts[vz] = vz
-        return mirror_verts
-
-    def get_mirror_verts_via_location(original, mirror, center, axis_name):
-        precision = 10
-        lookup = {}
-
-        for v in bm.verts:
-            x = "%.*f" % (precision, v.co[0])
-            y = "%.*f" % (precision, v.co[1])
-            z = "%.*f" % (precision, v.co[2])
-
-            if axis_name == "X":
-                key = (y, z)
-                lookup.setdefault(key, {})[x] = v.index
-            elif axis_name == "Y":
-                key = (x, z)
-                lookup.setdefault(key, {})[y] = v.index
-            else:
-                key = (x, y)
-                lookup.setdefault(key, {})[z] = v.index
-
-        mirror_verts = {}
-        for idx in original:
-            vo = bm.verts[idx]
-            x = "%.*f" % (precision, vo.co[0])
-            y = "%.*f" % (precision, vo.co[1])
-            z = "%.*f" % (precision, vo.co[2])
-
-            if axis_name == "X":
-                mirror_verts[idx] = lookup[(y, z)][_negate_string(x)]
-            elif axis_name == "Y":
-                mirror_verts[idx] = lookup[(x, z)][_negate_string(y)]
-            else:
-                mirror_verts[idx] = lookup[(x, y)][_negate_string(z)]
-
-        for vc in center:
-            mirror_verts[vc] = vc
-        return mirror_verts
-
-    def get_mirror_faces(mirror_verts):
-        faces = {}
-        loops = {}
-        for face in bm.faces:
-            vertlist = [v.index for v in face.verts]
-            faces[frozenset(vertlist)] = face.index
-            for loop in face.loops:
-                loops[(face.index, loop.vert.index)] = loop.index
-
-        mirror_faces = {}
-        for vertlist in faces:
-            try:
-                mirrored_vertlist = frozenset(mirror_verts[idx] for idx in vertlist)
-                mirror_faces[faces[vertlist]] = faces[mirrored_vertlist]
-            except KeyError:
-                pass
-        return mirror_faces, loops
-
-    def get_mirror_loops(mirror_verts, mirror_faces, loops):
-        mirror_loops = {}
-        for fidx in mirror_faces:
-            for loop in bm.faces[fidx].loops:
-                mirror_loops[loop.index] = loops[(mirror_faces[fidx], mirror_verts[loop.vert.index])]
-        return mirror_loops
-
-    def remove_vertex_groups(vg, sides):
-        for idx in sides[1] + sides[2]:
-            v = bm.verts[idx]
-            for vg_idx in list(v[vg].keys()):
-                del v[vg][vg_idx]
-
-    def fix_center_seam(center):
-        for v in obj.data.vertices:
-            if v.index in center:
-                v.select = True
-
-        bpy.ops.object.mode_set(mode='EDIT')
-        mode = tuple(bpy.context.scene.tool_settings.mesh_select_mode)
-        if mode != (True, False, False):
-            bpy.ops.mesh.select_mode(use_extend=False, use_expand=False, type='VERT')
-
-        bpy.ops.mesh.loop_multi_select(ring=False)
-
-        if clear_sharps:
-            bpy.ops.mesh.mark_sharp(clear=True)
-
-        if fix_center_method == "CLEAR":
-            _normal_clear(obj, limit=False)
-        elif fix_center_method == "TRANSFER":
-            _normal_transfer_from_obj(obj, normal_source_obj, center, clear_sharps=clear_sharps)
-
-        bpy.ops.mesh.select_all(action='DESELECT')
-        if mode != (True, False, False):
-            bpy.context.scene.tool_settings.mesh_select_mode = mode
-
-    is_uv_offset = obj.data.uv_layers and (uv_offset.x or uv_offset.y)
-    is_normal_mirror = not remove and not partial and mirror_custom_normals
-    normal_source_obj = None
-
-    if not remove and not partial and obj.data.has_custom_normals:
-        if mirror_custom_normals and fix_center and fix_center_method == "TRANSFER":
-            obj.update_from_editmode()
-            normal_source_obj = obj.copy()
-            normal_source_obj.data = obj.data.copy()
-
-    if not partial:
-        bpy.ops.mesh.reveal()
-        bpy.ops.mesh.select_all(action='SELECT')
-
-    bpy.ops.mesh.symmetrize(direction=direction, threshold=threshold)
-
-    if not partial:
-        bpy.ops.mesh.select_all(action='DESELECT')
-
+    bm.verts.index_update()
+    sides = tuple([v.index for v in side if v.is_valid] for side in (original, mirror, center))
     if is_normal_mirror:
+        if fix_center and clear_sharps:
+            seam = set(center)
+            for edge in edges:
+                if all(v in seam for v in edge.verts):
+                    edge.smooth = True
+        bm.faces.index_update()
+        processed_faces = {face.index for face in faces}
+    bmesh.update_edit_mesh(obj.data)
+    result = dict(original=sides[0], mirror=sides[1], center=sides[2], custom_normal=is_normal_mirror)
+    if not is_normal_mirror:
+        return result
+
+    with _active_object_mode(obj):
         if bpy.app.version < (4, 1, 0) and not obj.data.use_auto_smooth:
             obj.data.use_auto_smooth = True
-
-        bpy.ops.object.mode_set(mode='OBJECT')
 
         if bpy.app.version < (4, 1, 0):
             obj.data.calc_normals_split()
 
         loop_normals = [loop.normal.normalized() for loop in obj.data.loops]
 
-        bm = bmesh.new()
-        bm.from_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        _loop_index_update(bm)
-
-        sides, axis_name = sort_verts_into_sides()
-
-        if is_uv_offset:
-            offset_mirrored_uvs(bm, sides, uv_offset)
-            bm.to_mesh(obj.data)
-
-        if custom_normal_method == "INDEX":
-            mirror_verts = get_mirror_verts_via_index(*sides)
+        mesh = obj.data
+        original_ids, mirror_ids, center_ids = sides
+        if custom_normal_method == "INDEX" and not excluded:
+            partners = dict(zip(sorted(original_ids), sorted(mirror_ids)))
         else:
-            mirror_verts = get_mirror_verts_via_location(*sides, axis_name)
+            lookup = {tuple(mesh.vertices[i].co): i for i in mirror_ids}
+            partners = {}
+            for i in original_ids:
+                reflected = mesh.vertices[i].co.copy()
+                reflected[axis_index] *= -1
+                if (target := lookup.get(tuple(reflected))) is not None:
+                    partners[i] = target
+        partners.update((i, i) for i in center_ids)
 
-        mirror_faces, loop_map = get_mirror_faces(mirror_verts)
-        mirror_loops = get_mirror_loops(mirror_verts, mirror_faces, loop_map)
-        mirror_vector = AXIS_MAPPING[axis_name]
+        # A split normal belongs to a face corner. Match the reflected
+        # face first, then the corresponding corner within that face.
+        face_lookup = {frozenset(mesh.polygons[i].vertices): mesh.polygons[i] for i in processed_faces}
+        source_ids = set(original_ids)
+        for vertices, face in face_lookup.items():
+            if vertices.isdisjoint(source_ids) or not vertices.issubset(partners):
+                continue
+            target = face_lookup.get(frozenset(partners[i] for i in vertices))
+            if target is None:
+                continue
+            target_loops = dict(zip(target.vertices, target.loop_indices))
+            for vertex, loop in zip(face.vertices, face.loop_indices):
+                loop_normals[target_loops[partners[vertex]]] = loop_normals[loop].reflect(AXIS_MAPPING[axis])
 
-        for ml in mirror_loops:
-            loop_normals[mirror_loops[ml]] = loop_normals[ml].reflect(mirror_vector)
-
-        obj.data.normals_split_custom_set(loop_normals)
-
-        if sides[2] and fix_center:
-            fix_center_seam(sides[2])
-        else:
-            bpy.ops.object.mode_set(mode='EDIT')
-
-        if normal_source_obj:
-            bpy.data.objects.remove(normal_source_obj, do_unlink=True)
-
-        return {
-            'original': sides[0], 'mirror': sides[1], 'center': sides[2],
-            'custom_normal': True,
-        }
-
-    bpy.ops.object.mode_set(mode='OBJECT')
-
-    bm = bmesh.new()
-    bm.from_mesh(obj.data)
-    bm.verts.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-    _loop_index_update(bm)
-
-    vg = bm.verts.layers.deform.verify()
-    sides, _ = sort_verts_into_sides()
-
-    if is_uv_offset:
-        offset_mirrored_uvs(bm, sides, uv_offset)
-
-    if not mirror_vertex_groups:
-        remove_vertex_groups(vg, sides)
-
-    if is_uv_offset or not mirror_vertex_groups:
-        bm.to_mesh(obj.data)
-
-    bpy.ops.object.mode_set(mode='EDIT')
-
-    if remove or remove_redundant_center:
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.normal_update()
-        bm.verts.ensure_lookup_table()
-
-        if remove:
-            verts = [bm.verts[idx] for idx in sides[1]]
-            bmesh.ops.delete(bm, geom=verts, context='VERTS')
-        elif remove_redundant_center:
-            redundant = [
-                e for e in bm.edges
-                if e.is_manifold
-                and all(v.index in sides[2] for v in e.verts)
-                and round(e.calc_face_angle(), 5) <= redundant_threshold
-            ]
-            bmesh.ops.dissolve_edges(bm, edges=redundant, use_verts=True, use_face_split=False)
-            sides = (sides[0], sides[1], [])
-
-        bmesh.update_edit_mesh(obj.data)
-
-    return {
-        'original': sides[0], 'mirror': sides[1], 'center': sides[2],
-        'custom_normal': False,
-    }
+        seam = set(center_ids) if fix_center else set()
+        if seam and fix_center_method == 'CLEAR':
+            # Zero vectors ask Blender to reuse the current corner normals.
+            # Clear the existing custom layer first so those normals are automatic.
+            bpy.ops.mesh.customdata_custom_splitnormals_clear()
+            for loop in mesh.loops:
+                if loop.vertex_index in seam:
+                    loop_normals[loop.index] = Vector()
+        mesh.normals_split_custom_set(loop_normals)
+        if seam and fix_center_method == 'TRANSFER':
+            _normal_transfer_from_obj(obj, normal_source_obj, center_ids)
+    return result
 
 
 # --- object props + flick operator --------------------------------------------
@@ -971,10 +923,6 @@ def _ensure_default_lock(obj):
         sp.lock_x = sp.lock_y = sp.lock_z = True
 
 
-def _mio3_shape_keys_available():
-    return hasattr(bpy.ops.mesh, "mio3sk_symmetrize")
-
-
 def _can_symmetrize_shape_keys(obj):
     sk = getattr(obj.data, "shape_keys", None)
     if not sk:
@@ -983,6 +931,77 @@ def _can_symmetrize_shape_keys(obj):
     if not active_kb:
         return False
     return active_kb != sk.reference_key
+
+
+def _find_shape_key_updates(bm, basis_layer, axis, source_sign, threshold, partial, *,
+                            center_distance=None, excluded=()):
+    vertices = list(bm.verts)
+    if not vertices:
+        return []
+
+    basis = [vertex[basis_layer] for vertex in vertices]
+    tree = KDTree(len(vertices))
+    for index, coordinate in enumerate(basis):
+        tree.insert(coordinate, index)
+    tree.balance()
+
+    def partner(index):
+        reflected = basis[index].copy()
+        reflected[axis] *= -1
+        _, other, distance = tree.find(reflected)
+        return other if distance < threshold else -1
+
+    threshold_squared = threshold * threshold
+    updates = []
+    for index, source in enumerate(vertices):
+        source_basis = basis[index]
+        if source.hide or source in excluded or (partial and not source.select):
+            continue
+
+        basis_offset = source_basis[axis]
+
+        if center_distance is not None and abs(basis_offset) <= center_distance:
+            mirrored = source_basis.copy()
+            mirrored[axis] *= -1
+            # Check for an opposite-side candidate even when the vertex itself is nearer.
+            has_partner = basis_offset != 0 and any(
+                basis_offset * position[axis] < 0 and distance < threshold
+                for position, _, distance in tree.find_range(mirrored, threshold)
+            )
+            if not has_partner:
+                if source.co[axis] != 0:
+                    expected = source.co.copy()
+                    expected[axis] = 0
+                    updates.append((source, expected))
+                continue
+
+        if source_sign * basis_offset < 0:
+            continue
+        target_index = partner(index)
+        if target_index < 0:
+            continue
+        target = vertices[target_index]
+        target_basis = basis[target_index]
+        if target.hide or target in excluded:
+            continue
+
+        if target_index == index:
+            # A self-mirrored vertex has no deformation along the mirror axis.
+            expected = source.co.copy()
+            expected[axis] = source_basis[axis]
+        else:
+            if source_sign * target_basis[axis] > 0:
+                continue
+            if partner(target_index) != index:
+                continue
+            delta = source.co - source_basis
+            delta[axis] *= -1
+            expected = target_basis + delta
+
+        if (target.co - expected).length_squared > threshold_squared:
+            updates.append((target, expected))
+
+    return updates
 
 
 def _poll(context):
@@ -1007,13 +1026,14 @@ class MESH_OT_symmetrize_plus_draw(bpy.types.Operator):
         mx = obj.matrix_world
         offset = sum(obj.dimensions) / 3 * self.normal_offset
         indices = _flash_draw['indices']
-        mesh = obj.data
+        mesh = bmesh.from_edit_mesh(obj.data)
+        mesh.verts.ensure_lookup_table()
 
         coords = []
         for i in indices:
-            co = mesh.vertices[i].co.copy()
+            co = mesh.verts[i].co.copy()
             if offset:
-                co += mesh.vertices[i].normal * offset
+                co += mesh.verts[i].normal * offset
             coords.append(mx @ co)
 
         self.coords = coords
@@ -1085,6 +1105,11 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
     threshold: FloatProperty(default=0.0001)
     partial: BoolProperty(default=False)
     remove: BoolProperty(default=False)
+    keep_affected_selected: BoolProperty(
+        name="Keep Affected Vertices Selected",
+        description="In Edit Mode, select the mirrored vertices and center seam, or the vertices changed on the active shape key",
+        default=False,
+    )
     remove_redundant_center: BoolProperty(default=True)
     redundant_threshold: FloatProperty(default=0.05, min=0, max=1, step=0.1)
 
@@ -1111,7 +1136,24 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
     shape_keys: BoolProperty(
         name="Shape Keys",
         default=False,
-        description="Symmetrize the active shape key via mio3_shape_keys (requires that addon)",
+        description="Mirror asymmetric deformation on the active shape key using Basis vertex pairs",
+    )
+    snap_shape_key_center: BoolProperty(
+        name="Snap Centerline",
+        default=False,
+        description="Snap unpaired vertices near the Basis centerline to the mirror plane on the active shape key",
+    )
+    shape_key_center_distance: FloatProperty(
+        name="Center Distance",
+        description="Maximum distance from the mirror plane in Basis local coordinates",
+        default=0.001,
+        min=0.0,
+        precision=4,
+        step=0.1,
+    )
+    exclude_vertex_group: StringProperty(
+        name="Exclude Vertex Group",
+        description="Skip vertices assigned to this group, including zero-weight assignments",
     )
 
     can_shape_keys: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
@@ -1126,7 +1168,10 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
         column = layout.column(align=True)
 
         row = column.row(align=True)
-        row.prop(self, "axis", expand=True)
+        if context.mode == 'PAINT_WEIGHT':
+            row.label(text="Local X")
+        else:
+            row.prop(self, "axis", expand=True)
         row.prop(self, "direction", expand=True)
 
         if context.mode == 'PAINT_WEIGHT':
@@ -1141,9 +1186,22 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
         row.prop(self, 'partial', text='Selected' if self.partial else 'All', toggle=True)
         row.prop(self, 'remove', text='Remove' if self.remove else 'Symmetrize', toggle=True)
 
-        if self.can_shape_keys:
+        if self.can_shape_keys or self.shape_keys:
             column.separator()
             column.prop(self, "shape_keys", toggle=True)
+
+        if context.mode == 'EDIT_MESH' and (self.shape_keys or not self.remove):
+            column.prop(self, "keep_affected_selected")
+
+        if self.shape_keys or self.sculpt_mode or context.mode == 'SCULPT':
+            column.prop(self, "snap_shape_key_center", toggle=True)
+            if self.snap_shape_key_center:
+                column.prop(self, "shape_key_center_distance")
+
+        obj = context.active_object
+        if obj.vertex_groups or self.exclude_vertex_group:
+            column.separator()
+            column.prop_search(self, "exclude_vertex_group", obj, "vertex_groups", text="Exclude Vertex Group")
 
         is_normal_mirror = not self.partial and self.has_custom_normals and self.mirror_custom_normals
 
@@ -1187,11 +1245,10 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
         self.active = context.active_object
         self.weight_paint = context.mode == 'PAINT_WEIGHT'
         self.sculpt_mode = context.mode == 'SCULPT'
+        self.repeat_operation = _restore_operation_settings(self, context.mode)
+        self.repeat_weight_directional = self.weight_paint and self.repeat_operation and bool(self.flick_direction)
 
         if self.sculpt_mode:
-            if not _mio3_shape_keys_available():
-                self.report({'WARNING'}, "Enable the mio3_shape_keys addon to symmetrize shape keys in sculpt mode")
-                return {'CANCELLED'}
             if not _can_symmetrize_shape_keys(self.active):
                 self.report({'WARNING'}, "Select a shape key other than the basis")
                 return {'CANCELLED'}
@@ -1199,24 +1256,15 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
             self.partial = False
             self.remove = False
 
-        if self.partial and not self.weight_paint and not self.sculpt_mode:
-            bm = bmesh.from_edit_mesh(self.active.data)
-            if not [v for v in bm.verts if v.select]:
-                self.partial = False
-
         self.has_custom_normals = self.active.data.has_custom_normals
         self.has_vertex_groups = bool(self.active.vertex_groups)
         self.has_uvs = bool(self.active.data.uv_layers)
         self.can_shape_keys = (
             not self.weight_paint
-            and _mio3_shape_keys_available()
             and _can_symmetrize_shape_keys(self.active)
         )
-        if not self.can_shape_keys:
-            self.shape_keys = False
-
-        if self.remove_redundant_center and _is_hyper_bevel(self.active):
-            self.remove_redundant_center = False
+        if not self.weight_paint and self.shape_keys:
+            self.remove = False
 
         self.flick_distance = int(_pref('flick_distance', FLICK_DISTANCE_DEFAULT) * _hud_scale(context))
 
@@ -1327,13 +1375,21 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
                 alpha=0.5 if axes else 1.0,
             )
 
-        flick_title = self.flick_direction.replace('_', ' ').title() if self.flick_direction else "None"
+        if self.flick_direction:
+            flick_title = self.flick_direction.replace('_', ' ').title()
+        elif self.repeat_operation:
+            source, target = ('+', '-') if self.direction == 'POSITIVE' else ('-', '+')
+            flick_title = f"Repeat {source}{self.axis} to {target}{self.axis}"
+            if self.weight_paint and not self.repeat_weight_directional:
+                flick_title = "Repeat Mirror"
+        else:
+            flick_title = "None"
         _draw_label(context, flick_title, (p0.x, bottom_y), center=True, alpha=0.4)
 
         if self.weight_paint or self.sculpt_mode or self.remove:
             return
 
-        if self.shape_keys and self.can_shape_keys:
+        if self.shape_keys:
             bottom_y -= 15 * scale
             _draw_label(context, "Shape Keys", (p0.x, bottom_y), center=True, color=YELLOW, alpha=1.0)
             return
@@ -1423,7 +1479,7 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
                 events.append('K')
         else:
             events.extend(['X', 'Y', 'Z', 'S', 'P'])
-            if self.can_shape_keys:
+            if self.can_shape_keys or self.shape_keys:
                 events.append('K')
             if not self.remove and not self.shape_keys:
                 if self.has_uvs:
@@ -1435,6 +1491,9 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
                         events.append('V')
                 if self.has_custom_normals:
                     events.extend(['N', 'C'])
+
+        if self.sculpt_mode or self.shape_keys:
+            events.append('C')
 
         if event.type in events:
             if self.passthrough:
@@ -1449,7 +1508,8 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
 
             self._update_flick(context)
 
-            if can_finish and self.flick_vector.length > self.flick_distance:
+            if can_finish and self.flick_direction and self.flick_vector.length > self.flick_distance:
+                self._apply_flick_direction()
                 self.finish()
                 return self.execute(context)
 
@@ -1476,6 +1536,10 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
                 self.mirror_paired_bones = not self.mirror_paired_bones
                 _force_ui_update(context)
 
+            elif (self.sculpt_mode or self.shape_keys) and event.type == 'C' and event.value == 'PRESS':
+                self.snap_shape_key_center = not self.snap_shape_key_center
+                _force_ui_update(context)
+
             elif (
                 not self.weight_paint
                 and not self.sculpt_mode
@@ -1491,7 +1555,7 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
             elif (
                 not self.weight_paint
                 and not self.sculpt_mode
-                and self.can_shape_keys
+                and (self.can_shape_keys or self.shape_keys)
                 and event.type == 'K'
                 and event.value == 'PRESS'
             ):
@@ -1555,9 +1619,15 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
 
         elif can_finish and event.type in {'LEFTMOUSE', 'SPACE'} and event.value == 'PRESS':
             self.finish()
-            if self.weight_paint or self.sculpt_mode or self.flick_direction:
+            if self.weight_paint or self.sculpt_mode or self.flick_direction or self.repeat_operation:
                 if self.flick_direction:
                     self._apply_flick_direction()
+                elif self.repeat_weight_directional:
+                    toward = 'NEGATIVE' if self.direction == 'POSITIVE' else 'POSITIVE'
+                    self.flick_direction = f"{toward}_{self.axis}"
+                elif context.mode == 'EDIT_MESH' and self.axis not in _locked_axes(self.active):
+                    self.report({'WARNING'}, "The saved axis is locked. Flick along an enabled axis.")
+                    return {'CANCELLED'}
                 return self.execute(context)
             return {'CANCELLED'}
 
@@ -1572,15 +1642,14 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
 
     def _update_flick(self, context):
         self.flick_vector = self.mousepos - self.init_mouse
-        if not self.flick_vector.length:
+        minimum = 6 * _hud_scale(context) if self.repeat_operation else 0
+        if self.flick_vector.length <= minimum:
             self.flick_direction = ""
             return
         direction = _get_flick_direction(
             self, context, _flick_axes(self.active, self.weight_paint, self.sculpt_mode),
         )
-        if direction:
-            self.flick_direction = direction
-            self._apply_flick_direction()
+        self.flick_direction = direction or ""
 
     def _apply_flick_direction(self):
         direction, axis = self.flick_direction.split('_')
@@ -1608,6 +1677,7 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
             self.report({'WARNING'}, "No active vertex group")
             return {'CANCELLED'}
 
+        self.axis = 'X'
         active_vg = obj.vertex_groups.active
         paired_name = _paired_vertex_group_name(active_vg.name)
         paired_vg = obj.vertex_groups.get(paired_name) if paired_name else None
@@ -1621,8 +1691,9 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
                 return {'CANCELLED'}
             if paired_vg:
                 if self.flick_direction:
+                    toward = 'NEGATIVE' if self.direction == 'POSITIVE' else 'POSITIVE'
                     source_vg, dest_vg = _source_dest_vg_for_flick(
-                        active_vg, paired_vg, self.flick_direction,
+                        active_vg, paired_vg, f"{toward}_{self.axis}",
                     )
                 else:
                     source_vg, dest_vg = active_vg, paired_vg
@@ -1632,7 +1703,7 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
 
         if self.flick_direction:
             _mirror_vg_directional(
-                obj, active_vg, self.use_topology, self.direction, self.axis, self.threshold,
+                obj, self.use_topology, self.direction, self.threshold,
             )
         else:
             _vertex_group_mirror_op(self.use_topology)
@@ -1641,74 +1712,96 @@ class MESH_OT_symmetrize_plus_flick(bpy.types.Operator):
         return {'FINISHED'}
 
     def _execute_shape_keys(self, context):
-        if not _mio3_shape_keys_available():
-            self.report({'WARNING'}, "Enable the mio3_shape_keys addon to symmetrize shape keys")
-            return {'CANCELLED'}
-
         obj = context.active_object
         if not _can_symmetrize_shape_keys(obj):
             self.report({'WARNING'}, "Select a shape key other than the basis")
             return {'CANCELLED'}
 
         orig_mode = obj.mode
-        status = {'CANCELLED'}
         try:
-            if not self.partial:
-                if obj.mode != 'EDIT':
-                    bpy.ops.object.mode_set(mode='EDIT')
-                bpy.ops.mesh.select_all(action='SELECT')
+            if orig_mode != 'EDIT' and 'FINISHED' not in bpy.ops.object.mode_set(mode='EDIT'):
+                return {'CANCELLED'}
 
-            direction = f"{self.direction}_{self.axis}"
-            result = bpy.ops.mesh.mio3sk_symmetrize(
-                direction=direction,
-                threshold=self.threshold,
+            mesh = obj.data
+            bm = bmesh.from_edit_mesh(mesh)
+            basis_layer = bm.verts.layers.shape.get(mesh.shape_keys.reference_key.name)
+            if basis_layer is None:
+                self.report({'WARNING'}, "Could not read Basis coordinates in Edit Mode")
+                return {'CANCELLED'}
+
+            updates = _find_shape_key_updates(
+                bm, basis_layer, "XYZ".index(self.axis),
+                1 if self.direction == 'POSITIVE' else -1,
+                max(self.threshold, 0.00001), self.partial and orig_mode == 'EDIT',
+                center_distance=self.shape_key_center_distance if self.snap_shape_key_center else None,
+                excluded=_excluded_vertices(bm, obj, self.exclude_vertex_group),
             )
-            status = {'FINISHED'} if 'FINISHED' in result else {'CANCELLED'}
+            for vertex, coordinate in updates:
+                vertex.co = coordinate
+            if updates:
+                if self.keep_affected_selected and orig_mode == 'EDIT':
+                    _select_affected_vertices(context, bm, (vertex for vertex, _ in updates))
+                bmesh.update_edit_mesh(mesh, destructive=False)
         finally:
-            if orig_mode == 'SCULPT' and obj.mode != 'SCULPT':
-                bpy.ops.object.mode_set(mode='SCULPT')
-            elif orig_mode == 'EDIT' and obj.mode != 'EDIT':
-                bpy.ops.object.mode_set(mode='EDIT')
+            if obj.mode != orig_mode:
+                bpy.ops.object.mode_set(mode=orig_mode)
 
-        return status
+        return {'FINISHED'}
 
     def _execute_edit_mesh(self, context):
         obj = context.active_object
-        obj.update_from_editmode()
-
         data = {
             'direction': f"{self.direction}_{self.axis}",
             'threshold': self.threshold,
             'partial': self.partial,
             'remove': self.remove,
-            'remove_redundant_center': self.remove_redundant_center,
+            'remove_redundant_center': self.remove_redundant_center and not _is_hyper_bevel(obj),
             'redundant_threshold': self.redundant_threshold,
-            'uv_offset': Vector(self.uv_offset) if self.has_uvs and self.offset_uvs else Vector((0, 0)),
-            'mirror_vertex_groups': bool(self.has_vertex_groups and self.mirror_vertex_groups),
-            'mirror_custom_normals': bool(self.has_custom_normals and self.mirror_custom_normals),
+            'uv_offset': Vector(self.uv_offset) if self.offset_uvs else Vector((0, 0)),
+            'mirror_vertex_groups': self.mirror_vertex_groups,
+            'mirror_custom_normals': obj.data.has_custom_normals and self.mirror_custom_normals,
             'custom_normal_method': self.custom_normal_method,
             'fix_center': self.fix_center,
             'fix_center_method': self.fix_center_method,
             'clear_sharps': self.clear_sharps,
+            'exclude_vertex_group': self.exclude_vertex_group,
         }
 
         ret = symmetrize_mesh(obj, data)
 
-        _flash_draw['custom_normal'] = ret['custom_normal']
+        _flash_draw['custom_normals'] = ret['custom_normal']
         _flash_draw['remove'] = self.remove
-        _flash_draw['indices'] = ret['center'] if self.remove else ret['mirror'] + ret['center']
+        affected_indices = ret['center'] if self.remove else ret['mirror'] + ret['center']
+        _flash_draw['indices'] = affected_indices
 
-        if _flash_draw['indices']:
+        if self.keep_affected_selected and not self.remove and affected_indices:
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            _select_affected_vertices(context, bm, (bm.verts[i] for i in affected_indices))
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+        if _flash_draw['indices'] and context.area and context.area.type == 'VIEW_3D' and not bpy.app.background:
             bpy.ops.mesh.symmetrize_plus_draw('INVOKE_DEFAULT')
 
         return {'FINISHED'}
 
     def execute(self, context):
-        if context.mode == 'PAINT_WEIGHT' or self.weight_paint:
-            return self._execute_weight_paint(context)
-        if self.shape_keys or self.sculpt_mode:
-            return self._execute_shape_keys(context)
-        return self._execute_edit_mesh(context)
+        mode = context.mode
+        if mode == 'EDIT_MESH' and self.partial and not context.active_object.data.total_vert_sel:
+            self.report({'WARNING'}, "Select vertices or switch to All")
+            return {'CANCELLED'}
+        if mode == 'PAINT_WEIGHT':
+            result = self._execute_weight_paint(context)
+        elif self.shape_keys or mode == 'SCULPT':
+            result = self._execute_shape_keys(context)
+        else:
+            result = self._execute_edit_mesh(context)
+        if 'FINISHED' in result:
+            try:
+                _save_operation_settings(self, mode)
+            except OSError:
+                self.report({'WARNING'}, "Could not save Symmetrize Plus settings")
+        return result
 
 
 classes = (

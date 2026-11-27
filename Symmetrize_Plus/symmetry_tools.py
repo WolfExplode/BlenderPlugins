@@ -5,7 +5,7 @@ from itertools import chain
 import bmesh
 import bpy
 
-from .symmetry import find_asymmetric_vertices, make_vertices_symmetric
+from .symmetry import REPAIR_DISTANCE, find_asymmetric_vertices, make_vertices_symmetric
 
 
 class MESH_OT_symmetrize_plus_find_asymmetric(bpy.types.Operator):
@@ -43,11 +43,16 @@ class MESH_OT_symmetrize_plus_find_asymmetric(bpy.types.Operator):
 
 
 class MESH_OT_symmetrize_plus_make_symmetric(bpy.types.Operator):
-    """Move selected vertices to mirrored positions across the mesh's local X axis"""
+    """Move asymmetric selected vertices to mirrored positions across local X"""
 
     bl_idname = "mesh.symmetrize_plus_make_symmetric"
     bl_label = "Make Symmetric"
     bl_options = {'REGISTER', 'UNDO'}
+
+    repair_distance: bpy.props.FloatProperty(
+        name="Maximum Repair Distance", default=REPAIR_DISTANCE, min=0.0, precision=4,
+        description="Maximum distance to an opposite-side reference in mesh-local units",
+    )
 
     @classmethod
     def poll(cls, context):
@@ -60,9 +65,16 @@ class MESH_OT_symmetrize_plus_make_symmetric(bpy.types.Operator):
         if mesh.shape_keys and obj.active_shape_key != mesh.shape_keys.reference_key:
             self.report({'WARNING'}, "Editing the active shape key only")
 
-        result = make_vertices_symmetric(bm)
-        if result.skipped_centerline:
-            self.report({'INFO'}, "Skipped selected vertices on the centerline")
+        asymmetric = set(find_asymmetric_vertices(bm.verts))
+        selected = [vertex for vertex in bm.verts if vertex.select and vertex in asymmetric]
+        if not selected:
+            return {'FINISHED'}
+
+        unmatched = []
+        result = make_vertices_symmetric(bm, selected=selected, repair_distance=self.repair_distance,
+                                         unmatched=unmatched)
+        if unmatched:
+            self.report({'WARNING'}, f"No counterpart within repair distance for {len(unmatched)} vertices")
         if result.uneven_selection:
             self.report({'WARNING'}, "Uneven selection across X may produce ambiguous matches")
         if result.overlapping_selection:
