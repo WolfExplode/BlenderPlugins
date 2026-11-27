@@ -38,6 +38,14 @@ Blender's Scene radius only exists in Sculpt and Grease Pencil. **World Size** d
 - Every brush keeps its own world size, so switching brushes (including the Shift/Ctrl brushes) doesn't change another brush's size. Resizing a brush, with F, the slider or Shift/Ctrl+wheel, sets its new world size. With **Unified Size** on, all brushes share one.
 - The toggle is saved per scene, and it resumes when a file saved with it on is opened.
 
+## Image Editor mirror line
+
+In the Image Editor's **Paint** mode, open an image and click the mirror icon in the header to turn on **Mirror X**. Bpaint paints the same stroke on both sides of a vertical line. Drag the line to move it. The adjacent menu can hide or lock the line, or return it to the canvas center. Lock or hide the line to paint directly on it. The position and switches are saved with each image in the `.blend` file.
+
+Mirrored strokes appear when you release the mouse or pen. Blender's 2D paint API does not expose a second live brush cursor, so Bpaint records the stroke and sends the original and reflected paths to Blender's paint operator on release. This works with the selected brush and tablet pressure. It applies in the Image Editor; the 3D viewport keeps Blender's own texture paint symmetry.
+
+Each half is a separate Blender paint action, so **Undo twice** to remove a mirrored stroke (once for a stroke entirely on the mirror line). Airbrush spray while the pointer is stationary and multi-click curve strokes are not supported by the mirror handler.
+
 ## Known limitations
 
 - **Bpaint Average** only works in the 3D viewport. On UDIM canvases, Blender's color picker does not expose alpha, so transparent texels cannot be alpha-weighted as they are on single images.

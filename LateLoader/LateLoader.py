@@ -27,13 +27,19 @@ Policies, per add-on module name, stored in <Blender config>/LateLoader.json:
 waiting for them, and they finish loading a moment later, long before a human
 reaches for a tool. `manual` is for add-ons you rarely touch in a session.
 
+The same file also holds the manager's own state - the slow threshold, the view
+and the sort - so the window opens the way it was left rather than back at the
+defaults every restart.
+
 Author: WXP
 """
 
 import json
 import os
+import sys
 import time
 import traceback
+import types
 
 import bpy
 import addon_utils
@@ -72,6 +78,21 @@ _load_errors = {}
 _orig_enable = None
 _timings_dirty = False
 
+# None during a normal startup, where what to defer comes from the policies. A
+# set during a Reload Scripts, where it is exactly what was still waiting when
+# the reload began - see _session().
+_reload_skip = None
+
+# Manager UI state, persisted alongside the policies. These are window dressing,
+# not behaviour: a missing or nonsense value falls back to the default below.
+_settings = {}
+
+SETTING_DEFAULTS = {
+    "threshold_ms": int(SLOW_SECONDS * 1000),
+    "view": 'ALL',
+    "sort": 'TIME',
+}
+
 # module name -> (label, category, warning), rebuilt by scan().
 _info = {}
 
@@ -85,16 +106,20 @@ def config_path():
 
 
 def read_config():
-    """(policies, timings) from disk. Never raises - a bad config defers nothing."""
+    """(policies, timings, settings) from disk.
+
+    Never raises - a bad config defers nothing and opens the manager with the
+    default view.
+    """
     try:
         with open(config_path(), encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        return {}, {}
+        return {}, {}, {}
     except Exception:
         print("LateLoader: could not read %s, deferring nothing" % config_path())
         traceback.print_exc()
-        return {}, {}
+        return {}, {}, {}
 
     policies = {}
     raw = data.get("policies")
@@ -110,16 +135,24 @@ def read_config():
             if isinstance(module, str) and isinstance(seconds, (int, float)):
                 timings[module] = float(seconds)
 
-    return policies, timings
+    settings = {}
+    raw = data.get("settings")
+    if isinstance(raw, dict):
+        for key in SETTING_DEFAULTS:
+            if key in raw:
+                settings[key] = raw[key]
+
+    return policies, timings, settings
 
 
 def write_config():
-    """Persist policies and measured timings. Returns True on success."""
+    """Persist policies, measured timings and manager state. True on success."""
     global _timings_dirty
     keep = {m: p for m, p in _policies.items() if p in DEFERRED_POLICIES}
     data = {
         "policies": keep,
         "timings": {m: round(s, 4) for m, s in sorted(_timings.items())},
+        "settings": {k: setting(k) for k in SETTING_DEFAULTS},
     }
     try:
         with open(config_path(), "w", encoding="utf-8") as f:
@@ -150,6 +183,126 @@ def _record_timing(module, seconds):
 
 
 # ---------------------------------------------------------------------------
+# manager state
+# ---------------------------------------------------------------------------
+
+def setting(key):
+    """A stored manager setting, or its default if it is missing or invalid.
+
+    Validated on the way out rather than on the way in, so a config written by
+    a newer version - or hand-edited to something meaningless - degrades to the
+    default instead of feeding a bad enum identifier to the UI.
+    """
+    default = SETTING_DEFAULTS[key]
+    value = _settings.get(key, default)
+
+    if key == "threshold_ms":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return min(10000, max(1, int(value)))
+    if key == "view":
+        return value if value in {i[0] for i in VIEW_ITEMS} else default
+    if key == "sort":
+        return value if value in {i[0] for i in SORT_ITEMS} else default
+    return value
+
+
+def remember_settings(context=None):
+    """Copy the manager's current state off the window manager and save it.
+
+    Called from the property update callbacks, so it is on the path of every
+    keystroke in the threshold field and every click on a view button. The
+    write is deferred a moment rather than done here, so holding an arrow key
+    on the threshold costs one write instead of thirty.
+    """
+    wm = (context or bpy.context).window_manager
+    _settings.update({
+        "threshold_ms": int(wm.lateloader_threshold_ms),
+        "view": wm.lateloader_view,
+        "sort": wm.lateloader_sort,
+    })
+    _schedule_save()
+
+
+def _schedule_save():
+    if bpy.app.timers.is_registered(_save_settings):
+        return
+    bpy.app.timers.register(_save_settings, first_interval=1.0)
+
+
+def _save_settings():
+    write_config()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# surviving a script reload
+# ---------------------------------------------------------------------------
+
+SESSION_KEY = "_lateloader_session"
+
+
+def _session():
+    """A scratch module that outlives `importlib.reload` of this one.
+
+    Reload Scripts re-executes this file from scratch, so module globals cannot
+    tell a cold start from a reload. Blender only reloads startup scripts and
+    add-ons, so a module parked in sys.modules under a name of our own survives
+    and can carry what has to outlive a reload: whether startup has already
+    happened, what was still waiting when it did, and the real enable().
+
+    It has to survive more than one reload in a row, too. Reload Scripts runs
+    this file's body *twice* - once in a silent reload pass, once more inside
+    test_register() - with no unregister() in between. The second run starts
+    with wiped globals while the first run's wrapper is still installed, so
+    anything it reads off addon_utils may be our own work, not Blender's.
+    """
+    mod = sys.modules.get(SESSION_KEY)
+    if mod is None:
+        mod = types.ModuleType(SESSION_KEY)
+        # None means startup has not run yet in this process.
+        mod.pending = None
+        # The genuine addon_utils.enable, never one of our wrappers.
+        mod.real_enable = None
+        # The _drain_one currently on the timer list, from whichever run of
+        # this file registered it.
+        mod.drain = None
+        sys.modules[SESSION_KEY] = mod
+    return mod
+
+
+# Set on every _patched_enable, from every run of this file, so a wrapper left
+# behind by an earlier run is recognised as ours rather than taken for the
+# original. Identity checks cannot do that: each run defines a new function.
+WRAPPER_MARK = "_lateloader_wrapper"
+
+
+def _real_enable():
+    """Blender's own addon_utils.enable, whoever is holding it right now."""
+    session = _session()
+    current = addon_utils.enable
+    if not getattr(current, WRAPPER_MARK, False):
+        session.real_enable = current
+    return session.real_enable
+
+
+def _clear_stale():
+    """Undo whatever an earlier run of this file left installed.
+
+    Normally unregister() has already done this. During Reload Scripts it has
+    not, because the second run of the body follows the first without one.
+    """
+    global _orig_enable
+    session = _session()
+    if getattr(addon_utils.enable, WRAPPER_MARK, False) and session.real_enable:
+        addon_utils.enable = session.real_enable
+    if session.drain is not None and bpy.app.timers.is_registered(session.drain):
+        bpy.app.timers.unregister(session.drain)
+    session.drain = None
+    _orig_enable = None
+
+
+# ---------------------------------------------------------------------------
 # the startup intercept
 # ---------------------------------------------------------------------------
 
@@ -158,7 +311,18 @@ def _patched_enable(module_name, **kwargs):
 
     Deferrable add-ons go on the queue; everything else is enabled for real and
     timed, so the manager has a real cost to show next to each name.
+
+    During a Reload Scripts the decision is not the policy but the queue as it
+    stood a moment ago, and nothing is timed - a reload re-enables modules that
+    are already imported, which is not what any of them costs at startup.
     """
+    if _reload_skip is not None:
+        if module_name in _reload_skip:
+            if module_name not in _pending:
+                _pending.append(module_name)
+            return None
+        return _orig_enable(module_name, **kwargs)
+
     if policy_for(module_name) in DEFERRED_POLICIES and module_name not in NEVER_DEFER:
         if module_name not in _pending:
             _pending.append(module_name)
@@ -171,12 +335,15 @@ def _patched_enable(module_name, **kwargs):
     return mod
 
 
+setattr(_patched_enable, WRAPPER_MARK, True)
+
+
 def _restore_enable():
-    """Put addon_utils.enable back, if we are still the one holding it."""
+    """Put addon_utils.enable back, if one of our wrappers is still holding it."""
     global _orig_enable
     if _orig_enable is None:
         return
-    if addon_utils.enable is _patched_enable:
+    if getattr(addon_utils.enable, WRAPPER_MARK, False):
         addon_utils.enable = _orig_enable
     _orig_enable = None
 
@@ -464,6 +631,7 @@ def rebuild(context=None):
 
 def _view_updated(self, context):
     rebuild(context)
+    remember_settings(context)
 
 
 class LATELOADER_UL_addons(bpy.types.UIList):
@@ -668,6 +836,11 @@ class LATELOADER_OT_manage(bpy.types.Operator):
             return wm.invoke_props_dialog(self, width=640)
 
     def execute(self, context):
+        # Closing the dialog is a natural moment to flush whatever the debounce
+        # is still holding, rather than waiting out the last second.
+        if bpy.app.timers.is_registered(_save_settings):
+            bpy.app.timers.unregister(_save_settings)
+            write_config()
         return {'FINISHED'}
 
     def draw(self, context):
@@ -786,26 +959,51 @@ def menu_draw(self, context):
 
 def _install_hook():
     """Patch addon_utils.enable before Blender's startup enable loop runs."""
-    global _orig_enable
+    global _orig_enable, _reload_skip
 
     # Headless Blender has no interactive user to load add-ons on demand, and a
     # render or batch script needs everything present. Never defer there.
     if bpy.app.background:
         return
 
-    policies, timings = read_config()
+    policies, timings, settings = read_config()
     _policies.update(policies)
     _timings.update(timings)
+    _settings.update(settings)
+
+    # Before anything reads addon_utils.enable: it may still be the wrapper a
+    # previous run of this file installed, and taking that for the original is
+    # how a wrapper ends up calling itself forever.
+    _real_enable()
+    _clear_stale()
+
+    session = _session()
+    if session.pending is None:
+        # A cold start. Defer by policy and time everything we let through.
+        session.pending = []
+    else:
+        # Reload Scripts. Blender has just disabled every add-on and is about
+        # to re-enable them all, in this same call, before the event loop gets
+        # a turn. Left alone, the policies would fire a second time: add-ons
+        # loaded by hand would silently vanish, and every add-on still on the
+        # startup path would be re-timed warm, overwriting the real startup
+        # measurements. So carry the queue across instead of rebuilding it.
+        _reload_skip = set(session.pending)
+        if not _reload_skip:
+            # Everything was loaded. A reload has nothing to hold back and
+            # nothing worth measuring, so stay out of it entirely.
+            return
 
     # Installed even with an empty config: the hook is also what measures each
     # add-on, and the first run is exactly when there is nothing to defer yet
     # and everything to measure.
-    _orig_enable = addon_utils.enable
+    _orig_enable = _real_enable()
     addon_utils.enable = _patched_enable
 
     # Fires once the event loop is running, which is after the startup enable
     # loop has finished. Restores enable() and drains the background queue.
     bpy.app.timers.register(_drain_one, first_interval=0.0)
+    session.drain = _drain_one
 
 
 def register():
@@ -815,10 +1013,13 @@ def register():
     wm = bpy.types.WindowManager
     wm.lateloader_addons = bpy.props.CollectionProperty(type=LATELOADER_PG_addon)
     wm.lateloader_index = bpy.props.IntProperty(name="Add-on")
+    # Defaults come from the config, which _install_hook already read at import
+    # time. Nothing is ever written to these properties on startup, so they read
+    # back as their default - which makes the default the place to restore from.
     wm.lateloader_view = bpy.props.EnumProperty(
-        name="Show", items=VIEW_ITEMS, default='ALL', update=_view_updated)
+        name="Show", items=VIEW_ITEMS, default=setting("view"), update=_view_updated)
     wm.lateloader_sort = bpy.props.EnumProperty(
-        name="Sort", items=SORT_ITEMS, default='TIME', update=_view_updated)
+        name="Sort", items=SORT_ITEMS, default=setting("sort"), update=_view_updated)
     wm.lateloader_filter = bpy.props.StringProperty(
         name="Search",
         description="Show only add-ons whose name, module or category matches",
@@ -828,7 +1029,7 @@ def register():
     wm.lateloader_threshold_ms = bpy.props.IntProperty(
         name="Slow Above",
         description="Register cost at which an add-on counts as slow",
-        default=int(SLOW_SECONDS * 1000), min=1, max=10000,
+        default=setting("threshold_ms"), min=1, max=10000,
         update=_view_updated,
     )
 
@@ -836,6 +1037,11 @@ def register():
 
 
 def unregister():
+    # Reload Scripts unregisters, re-imports and registers again. Hand the
+    # queue to the copy of this module that is about to replace us, so what is
+    # loaded stays loaded and what is waiting keeps waiting.
+    _session().pending = list(_pending)
+
     bpy.types.TOPBAR_MT_blender.remove(menu_draw)
 
     wm = bpy.types.WindowManager
@@ -848,8 +1054,10 @@ def unregister():
         bpy.utils.unregister_class(cls)
 
     _restore_enable()
-    if bpy.app.timers.is_registered(_drain_one):
-        bpy.app.timers.unregister(_drain_one)
+    _clear_stale()
+    if bpy.app.timers.is_registered(_save_settings):
+        bpy.app.timers.unregister(_save_settings)
+        write_config()
 
 
 # Runs at import time, which for a startup script is before add-ons are

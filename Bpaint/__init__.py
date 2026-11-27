@@ -8,18 +8,18 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.interpolate import poly_3d_calc
 
-from . import world_size
+from . import mirror_line, world_size
 
 bl_info = {
     "name": "Bpaint",
     "author": "WXP",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (5, 1, 0),
-    "location": "Texture Paint mode",
+    "location": "Texture Paint mode and Image Editor Paint mode",
     "description": "Bbrush-style modifier brushes for Texture Paint: hold Shift for Blur, hold Ctrl for Mask "
                    "(stencil image created automatically). Alt+LMB inverts the stroke instead of Ctrl. "
                    "Adds a Bpaint Average brush that paints the average color under it, "
-                   "and a World Size toggle that keeps brush size constant in world units.",
+                   "a World Size toggle, and a movable X mirror line in the Image Editor.",
     "category": "Paint",
 }
 
@@ -518,21 +518,28 @@ class PAINT_OT_bpaint_stroke(bpy.types.Operator):
         return context.mode == "PAINT_TEXTURE"
 
     def invoke(self, context, event):
-        if not event.alt and event.shift != event.ctrl:
-            _engage(context, "SHIFT" if event.shift else "CTRL")
-        ip = context.tool_settings.image_paint
-        brush = ip.brush
-        if brush is not None and brush.image_brush_type == "MASK":
-            _ensure_stencil(context)
-        if context.area is None or context.area.type != "VIEW_3D":
-            return {"PASS_THROUGH"}
-        world_size.before_stroke(context)
-        if brush is not None and brush.name == AVERAGE_BRUSH_NAME:
-            color = _average_under_cursor(context, event)
-            if color is not None:
-                ups = ip.unified_paint_settings
-                (ups if ups.use_unified_color else brush).color = color
+        _stroke_setup(context, event)
         return {"PASS_THROUGH"}
+
+
+def _stroke_setup(context, event):
+    """Prepare Bpaint's modifier brush and 3D-only stroke features."""
+    if context.mode != "PAINT_TEXTURE":
+        return
+    if not event.alt and event.shift != event.ctrl:
+        _engage(context, "SHIFT" if event.shift else "CTRL")
+    ip = context.tool_settings.image_paint
+    brush = ip.brush
+    if brush is not None and brush.image_brush_type == "MASK":
+        _ensure_stencil(context)
+    if context.area is None or context.area.type != "VIEW_3D":
+        return
+    world_size.before_stroke(context)
+    if brush is not None and brush.name == AVERAGE_BRUSH_NAME:
+        color = _average_under_cursor(context, event)
+        if color is not None:
+            ups = ip.unified_paint_settings
+            (ups if ups.use_unified_color else brush).color = color
 
 
 class PAINT_OT_bpaint_shift_wheel(bpy.types.Operator):
@@ -575,6 +582,7 @@ def register():
     _schedule_brush_creation()
     kc = bpy.context.window_manager.keyconfigs.addon
     if kc is None:
+        mirror_line.register()
         return
 
     km = kc.keymaps.new(name="Window", space_type="EMPTY")
@@ -610,6 +618,7 @@ def register():
     addon_keymaps.append((km, kmi))
     kmi = km.keymap_items.new("paint.bpaint_stroke", "LEFTMOUSE", "PRESS", alt=-1, head=True)
     addon_keymaps.append((km, kmi))
+    mirror_line.register()
 
 
 def unregister():
@@ -623,6 +632,7 @@ def unregister():
     for km, kmi in addon_keymaps:
         km.keymap_items.remove(kmi)
     addon_keymaps.clear()
+    mirror_line.unregister()
     world_size.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

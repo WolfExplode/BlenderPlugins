@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+id = "amaranth"
+name = "Amaranth"
+version = "1.0.35"
+tagline = "A collection of tools to improve productivity"
+maintainer = "Pablo Vazquez <pablo@blender.org>"
+type = "add-on"
+tags = ["3D View", "Render", "Compositing", "User Interface", "Scene", "Lighting"]
+blender_version_min = "5.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+website = "https://projects.blender.org/extensions/amaranth"
+copyright = [
+    "2024 Pablo Vazquez",
+    "2024 Ursula Kurdali",
+    "2024 Sergey Sharybin",
+    "2024 Lukas Tönne",
+    "2024 Cesar Saez",
+    "2024 CansecoGPC",
+]

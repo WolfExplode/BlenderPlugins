@@ -86,6 +86,11 @@ edited by hand:
   "timings": {
     "SimpleBake": 0.3114,
     "bl_ext.user_default.hardops": 1.4022
+  },
+  "settings": {
+    "threshold_ms": 50,
+    "view": "ALL",
+    "sort": "TIME"
   }
 }
 ```
@@ -93,6 +98,13 @@ edited by hand:
 Module names are what appears in `bpy.context.preferences.addons` — extensions
 carry their full `bl_ext.<repo>.<name>` path. `timings` is measured, not
 configured; delete it and it is measured again on the next start.
+
+`settings` is the manager dialog's own state — the slow threshold, the view and
+the sort — saved when you change it so the dialog opens the way you left it
+instead of back at the defaults on every restart. It is cosmetic: a missing,
+misspelled or out-of-range value falls back to the default rather than failing.
+The search box is deliberately not saved; a stale search on open would look like
+half your add-ons had vanished.
 
 ## Measuring
 
@@ -119,7 +131,8 @@ The dialog shows:
   time is still on the startup path and how much has been moved off it.
 - **Slow above (ms) / Defer Everything Slower.** One click puts every add-on
   measured at or above the threshold on `background`. The fastest way to a
-  configuration that is worth having; adjust individual add-ons afterwards.
+  configuration that is worth having; adjust individual add-ons afterwards. The
+  threshold, the view and the sort are remembered across restarts.
 - **A scrolling list** of every enabled add-on with its measured cost, anything
   at or above the threshold marked. Search by name, module or category; sort by
   cost, name, category or module; filter to **Deferred**, **Slow** or
@@ -144,6 +157,16 @@ Operators, for keymaps or scripting:
 | `lateloader.clear_policies` | Put every add-on back on `startup` |
 
 ## Behaviour worth knowing
+
+**Reload Scripts does not re-defer.** Blender's *System ▸ Reload Scripts* (F8)
+disables every add-on, re-imports the startup scripts — this one included — and
+re-enables everything, all before the event loop gets a turn. Treating that as a
+second startup would unload add-ons you had loaded by hand and overwrite the
+real startup timings with warm re-import numbers. Instead the queue is carried
+across the reload: what was loaded loads again, what was still waiting keeps
+waiting, and nothing is measured. An add-on whose policy you changed to
+`startup` while it was still waiting stays waiting until the next real start, or
+until you press its load button.
 
 **Headless Blender never defers.** A `--background` render or batch script needs
 every add-on present and has no interactive user to load them on demand, so the

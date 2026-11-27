@@ -33,6 +33,11 @@ from bpy_extras.view3d_utils import (
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
+if __package__:
+    from . import symmetry_tools
+else:
+    symmetry_tools = None
+
 addon_keymaps = []
 
 SUPPORTED_MODES = {'EDIT_MESH', 'PAINT_WEIGHT', 'SCULPT'}
@@ -1711,7 +1716,7 @@ classes = (
     SymmetrizePlusProps,
     MESH_OT_symmetrize_plus_draw,
     MESH_OT_symmetrize_plus_flick,
-)
+) + (symmetry_tools.classes if symmetry_tools else ())
 
 
 def register_keymaps():
@@ -1741,9 +1746,13 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Object.symmetrize_plus = PointerProperty(type=SymmetrizePlusProps)
     register_keymaps()
+    if symmetry_tools:
+        bpy.types.VIEW3D_MT_edit_mesh.append(symmetry_tools.draw_mesh_menu)
 
 
 def unregister():
+    if symmetry_tools:
+        bpy.types.VIEW3D_MT_edit_mesh.remove(symmetry_tools.draw_mesh_menu)
     unregister_keymaps()
     del bpy.types.Object.symmetrize_plus
     for cls in reversed(classes):

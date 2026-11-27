@@ -10,6 +10,13 @@ Symmetrize with a flick gizmo. Unlike Machin3tools's symmetrize. This is made to
 
 https://github.com/user-attachments/assets/38148eae-46a3-4b89-8f52-3f8f479f8bf8
 
+In Edit Mode, use **Mesh → Symmetrize Plus** or the **F3** search for these tools:
+
+- **Find Asymmetric** selects vertices on the active mesh with no matching position across its local X axis. Switches to Vertex Select to show the results.
+- **Make Symmetric** moves selected vertices to matching positions across local X without changing topology. For pairs selected on both sides, the positive X side stays in place. Select one side to use the other geometry as the reference.
+
+These commands were inspired by Sergey Sharybin's symmetry tools in Amaranth.
+
 ## Symmetrize weight paints
 
 https://github.com/user-attachments/assets/b8f7a2f3-0156-4679-845f-4998d819a115
