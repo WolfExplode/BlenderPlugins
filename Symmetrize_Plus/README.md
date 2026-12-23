@@ -12,7 +12,7 @@ https://github.com/user-attachments/assets/38148eae-46a3-4b89-8f52-3f8f479f8bf8
 
 In Edit Mode, use **Mesh → Symmetrize Plus** or the **F3** search for these tools:
 
-- **Find Asymmetric** selects vertices on the active mesh with no matching position across its local X axis. Switches to Vertex Select to show the results.
+- **Find Asymmetric** selects vertices on the active mesh with no matching position across its local X axis. It checks the mesh before modifiers with all enabled shape-key values applied, regardless of which key is selected. Enable **Ignore Shape Keys** in **F9** to check Basis geometry alone. The operator switches to Vertex Select to show the results.
 - **Make Symmetric** checks the current Edit Mode coordinates across local X, including the active shape key when editing one. It moves only selected vertices found asymmetric by the same 0.001 local-unit tolerance as **Find Asymmetric**. For asymmetric pairs selected on both sides, positive X is the reference. Select one side to use the other geometry as the reference. **Maximum Repair Distance** in F9 defaults to 0.01 local units. Vertices without an opposite-side reference within that distance stay in place, and the operator reports how many it skipped.
 
 Mesh operations affect only the active mesh in multi-object Edit Mode. In **Selected** mode, UV offsets apply only to mirrored faces produced by the operation.

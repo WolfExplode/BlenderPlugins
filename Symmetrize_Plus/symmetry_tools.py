@@ -1,11 +1,51 @@
 """Edit Mesh symmetry commands inspired by Sergey Sharybin's Amaranth tools."""
 
-from itertools import chain
+from operator import attrgetter
 
 import bmesh
 import bpy
+import numpy as np
 
-from .symmetry import REPAIR_DISTANCE, find_asymmetric_vertices, make_vertices_symmetric
+from .symmetry import REPAIR_DISTANCE, find_asymmetric_indices, make_vertices_symmetric, position_array
+
+
+def _read_coordinates(points):
+    coordinates = np.empty(len(points) * 3, np.float32)
+    points.foreach_get("co", coordinates)
+    return coordinates.reshape(-1, 3)
+
+
+def _edit_coordinates(obj, vertices):
+    """Return the live Edit Mode coordinates of all BMesh vertices."""
+    if obj.data.shape_keys:
+        # Flushing would be faster to read. After topology changes, though, an
+        # extra flush alters the shape keys Blender saves.
+        return position_array([vertex.co for vertex in vertices])
+    obj.update_from_editmode()
+    return _read_coordinates(obj.data.vertices)
+
+
+def _shape_key_mix_coordinates(obj, bm):
+    # Use Blender's own shape-key evaluation on an unlinked copy. Write a copy of
+    # the live BMesh into it, because writing also updates the BMesh's shape-key
+    # layers. This leaves the original keys, pin, and Edit Mode data untouched.
+    snapshot_mesh = obj.data.copy()
+    try:
+        snapshot_bm = bm.copy()
+        try:
+            snapshot_bm.to_mesh(snapshot_mesh)
+        finally:
+            snapshot_bm.free()
+        snapshot = obj.copy()
+        try:
+            snapshot.data = snapshot_mesh
+            snapshot.show_only_shape_key = False
+            mix = snapshot.shape_key_add(name="Symmetrize Plus Mix", from_mix=True)
+            return _read_coordinates(mix.data)
+        finally:
+            bpy.data.objects.remove(snapshot)
+    finally:
+        bpy.data.meshes.remove(snapshot_mesh)
 
 
 class MESH_OT_symmetrize_plus_find_asymmetric(bpy.types.Operator):
@@ -15,26 +55,59 @@ class MESH_OT_symmetrize_plus_find_asymmetric(bpy.types.Operator):
     bl_label = "Find Asymmetric"
     bl_options = {'REGISTER', 'UNDO'}
 
+    basis_only: bpy.props.BoolProperty(
+        name="Ignore Shape Keys",
+        description="Check Basis geometry without the enabled shape-key mix",
+        default=False,
+    )
+
     @classmethod
     def poll(cls, context):
         return context.mode == 'EDIT_MESH'
 
     def execute(self, context):
-        mesh = context.active_object.data
+        obj = context.active_object
+        mesh = obj.data
         bm = bmesh.from_edit_mesh(mesh)
         vertices = list(bm.verts)
         if not vertices:
             return {'FINISHED'}
 
+        keys = mesh.shape_keys
+        has_mix = keys is not None and not self.basis_only and (
+            not keys.use_relative or any(
+                key != keys.reference_key and key.value and not key.mute for key in keys.key_blocks
+            )
+        )
+        if has_mix:
+            coordinates = _shape_key_mix_coordinates(obj, bm)
+            if len(coordinates) != len(vertices):
+                self.report({'WARNING'}, "The shape-key mix does not match the Edit Mode mesh")
+                return {'CANCELLED'}
+        elif keys is not None:
+            basis = bm.verts.layers.shape.get(keys.reference_key.name)
+            if basis is None:
+                self.report({'WARNING'}, "Could not read Basis coordinates in Edit Mode")
+                return {'CANCELLED'}
+            if obj.active_shape_key == keys.reference_key:
+                coordinates = position_array([vertex.co for vertex in vertices])
+            else:
+                coordinates = position_array([vertex[basis] for vertex in vertices])
+        else:
+            coordinates = _edit_coordinates(obj, vertices)
+        asymmetric = [vertices[index] for index in find_asymmetric_indices(
+            coordinates, hidden=lambda index: vertices[index].hide
+        )]
+
         if context.tool_settings.mesh_select_mode[:] != (True, False, False):
             bpy.ops.mesh.select_mode(type='VERT')
 
-        # Replace the previous selection, including edges and faces.
-        for element in chain(bm.faces, bm.edges, vertices):
-            if element.select:
-                element.select = False
+        # Replace the previous selection. Flushing in Vertex Select rebuilds
+        # the edge and face selection.
+        for vertex in filter(attrgetter("select"), vertices):
+            vertex.select = False
         bm.select_history.clear()
-        for vertex in find_asymmetric_vertices(vertices):
+        for vertex in asymmetric:
             vertex.select = True
 
         bm.select_flush_mode()
@@ -65,14 +138,18 @@ class MESH_OT_symmetrize_plus_make_symmetric(bpy.types.Operator):
         if mesh.shape_keys and obj.active_shape_key != mesh.shape_keys.reference_key:
             self.report({'WARNING'}, "Editing the active shape key only")
 
-        asymmetric = set(find_asymmetric_vertices(bm.verts))
-        selected = [vertex for vertex in bm.verts if vertex.select and vertex in asymmetric]
+        vertices = list(bm.verts)
+        coordinates = _edit_coordinates(obj, vertices)
+        asymmetric = sorted(find_asymmetric_indices(
+            coordinates, hidden=lambda index: vertices[index].hide
+        ))
+        selected = [vertex for vertex in map(vertices.__getitem__, asymmetric) if vertex.select]
         if not selected:
             return {'FINISHED'}
 
         unmatched = []
         result = make_vertices_symmetric(bm, selected=selected, repair_distance=self.repair_distance,
-                                         unmatched=unmatched)
+                                         unmatched=unmatched, coordinates=coordinates)
         if unmatched:
             self.report({'WARNING'}, f"No counterpart within repair distance for {len(unmatched)} vertices")
         if result.uneven_selection:
