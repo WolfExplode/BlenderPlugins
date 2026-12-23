@@ -1,0 +1,6 @@
+# Store and check out text files with LF. Git detects binary files itself.
+* text=auto eol=lf
+
+# Windows batch files need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
