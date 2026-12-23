@@ -17,6 +17,10 @@ While it holds that function it also times every add-on it lets through, so the
 manager can show what each one costs rather than making you guess from module
 names.
 
+It also removes two costs that belong to Blender rather than to any add-on:
+Blender's own scripts being recompiled on every launch, and the extension
+system's network setup running before the first draw.
+
 Policies, per add-on module name, stored in <Blender config>/LateLoader.json:
 
     startup     load normally during startup (the default for anything unlisted)
@@ -39,6 +43,7 @@ import sys
 import time
 import traceback
 import types
+from importlib import _bootstrap_external, import_module
 
 import bpy
 import addon_utils
@@ -79,6 +84,9 @@ _load_errors = {}
 _orig_enable = None
 _timings_dirty = False
 _viewport_drawn = False
+
+# Calls taken out of bl_pkg's register(), run in order after the first draw.
+_postponed = []
 
 # None during a normal startup, where what to defer comes from the policies. A
 # set during a Reload Scripts, where it is exactly what was still waiting when
@@ -306,8 +314,94 @@ def _clear_stale():
 
 
 # ---------------------------------------------------------------------------
+# bytecode cache
+# ---------------------------------------------------------------------------
+
+def _install_root():
+    """The versioned folder holding Blender's own scripts and Python."""
+    return os.path.normcase(os.path.normpath(bpy.utils.resource_path('LOCAL')))
+
+
+def _cache_blender_bytecode():
+    """Give Blender's own scripts a bytecode cache that can be written to.
+
+    Blender ships without .pyc files. Installed under Program Files, Python
+    cannot create them either, so hundreds of modules are recompiled from
+    source on every launch. Send the .pyc files for those modules, and only
+    those, to Blender's per-user cache folder. Python still checks each one
+    against its source, so a Blender update invalidates them by itself.
+
+    An installation that already has a __pycache__ folder keeps using it.
+    `sys.pycache_prefix` is the documented switch for this, but it would move
+    the caches of every add-on too.
+    """
+    original = _bootstrap_external.cache_from_source
+    if getattr(original, WRAPPER_MARK, False):
+        return    # still installed from before a Reload Scripts
+
+    root = _install_root() + os.sep
+    target = os.path.join(bpy.app.cachedir, "LateLoader", "%d.%d" % bpy.app.version[:2])
+    has_cache = {}
+
+    def cache_from_source(path, *args, **kwargs):
+        cached = original(path, *args, **kwargs)
+        folder, name = os.path.split(cached)
+        if not os.path.normcase(folder).startswith(root):
+            return cached
+        if folder not in has_cache:
+            has_cache[folder] = os.path.isdir(folder)
+        if has_cache[folder]:
+            return cached
+        return os.path.join(target, os.path.dirname(folder)[len(root):], name)
+
+    setattr(cache_from_source, WRAPPER_MARK, True)
+    _bootstrap_external.cache_from_source = cache_from_source
+
+
+# ---------------------------------------------------------------------------
 # the startup intercept
 # ---------------------------------------------------------------------------
+
+# In the order bl_pkg.register() calls them, which matters: an interrupted
+# listing download is rolled back before a new one is started.
+POSTPONED_BL_PKG = (
+    "_remote_asset_library_restore_backups",
+    "_remote_asset_library_sync_all_periodic",
+)
+
+
+def _enable_bl_pkg(module_name, **kwargs):
+    """Enable bl_pkg with its asset library sync held back until after drawing.
+
+    Those two calls import an HTTP stack and start a download process, and
+    nothing on screen waits for either.
+    """
+    try:
+        package = import_module(module_name)
+    except Exception:
+        # Let Blender hit the same error, and report it the way it always does.
+        return _orig_enable(module_name, **kwargs)
+
+    originals = {}
+    for name in POSTPONED_BL_PKG:
+        func = getattr(package, name, None)
+        if callable(func):
+            originals[name] = func
+            setattr(package, name, lambda func=func: _postponed.append(func))
+    try:
+        return _orig_enable(module_name, **kwargs)
+    finally:
+        for name, func in originals.items():
+            setattr(package, name, func)
+
+
+def _run_postponed():
+    while _postponed:
+        try:
+            _postponed.pop(0)()
+        except Exception:
+            traceback.print_exc()
+
 
 def _patched_enable(module_name, **kwargs):
     """Stand-in for addon_utils.enable during startup only.
@@ -331,8 +425,9 @@ def _patched_enable(module_name, **kwargs):
             _pending.append(module_name)
         return None
 
+    enable = _enable_bl_pkg if module_name == "bl_pkg" else _orig_enable
     start = time.perf_counter()
-    mod = _orig_enable(module_name, **kwargs)
+    mod = enable(module_name, **kwargs)
     if mod is not None:
         _record_timing(module_name, time.perf_counter() - start)
     return mod
@@ -411,7 +506,7 @@ def _drain_one():
         _restore_enable()
 
     module = next((m for m in _pending if policy_for(m) == POLICY_BACKGROUND), None)
-    if module is None:
+    if module is None and not _postponed:
         _remove_draw_handler()
         if _timings_dirty:
             write_config()
@@ -430,6 +525,7 @@ def _drain_one():
                     area.tag_redraw()
             return 0.1
         _remove_draw_handler()
+        _run_postponed()
         return STARTUP_GRACE_SECONDS
 
     if wm.is_interface_locked:
@@ -1096,6 +1192,13 @@ def unregister():
 # Runs at import time, which for a startup script is before add-ons are
 # enabled. register() is called by Blender later and is too late for the hook.
 # Wrapped because nothing here is worth failing a Blender launch over.
+try:
+    # Before anything else is imported, and in headless Blender as well.
+    _cache_blender_bytecode()
+except Exception:
+    print("LateLoader: Blender's scripts will be recompiled on every launch")
+    traceback.print_exc()
+
 try:
     _install_hook()
 except Exception:

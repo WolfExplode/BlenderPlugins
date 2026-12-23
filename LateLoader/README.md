@@ -46,14 +46,48 @@ There is nothing else to undo.
 It **never patches Blender's installation.** CleanPanels implements the same
 idea by overwriting `addon_utils.py` inside `Program Files`, which needs write
 access there and is silently reverted by every Blender update — leaving you
-slower with no indication why. LateLoader replaces one function in memory,
-for the duration of startup, and puts it back.
+slower with no indication why. LateLoader only changes functions in memory:
+`addon_utils.enable` for the duration of startup, and the lookup that decides
+where Python caches Blender's own scripts for the whole session.
 
 It **never disables an add-on or edits your preferences.** A deferred add-on
 stays in `prefs.addons` exactly as before; it is simply not registered yet.
 Verified: all 68 preference entries survive a `save_userpref()` while deferred.
 
 It does not manage panels, categories, keymaps or anything else. One goal.
+
+## Startup costs that are not add-ons
+
+Two are removed automatically. Measured on Blender 5.2 with 69 add-ons and the
+same policies before and after, median time to first viewport draw went from
+**2.94s to 2.15s**.
+
+**Blender recompiles its own scripts on every launch.** It ships without
+`.pyc` files, and under `Program Files` Python cannot create them, so about 400
+modules are compiled from source each time. LateLoader points the cache for
+those modules, and no others, at
+`%LOCALAPPDATA%\Blender Foundation\Blender\Cache\LateLoader`. The first launch
+fills it. Python checks every entry against its source, so Blender updates need
+no attention, and the folder can be deleted at any time.
+
+**`bl_pkg` prepares asset library downloads before anything is drawn.** It still
+registers during startup, but the asset library sync runs right after the first
+viewport draw instead.
+
+Two more costs come before any startup script runs, so LateLoader cannot reach
+them:
+
+- **Scripts Blender loads before LateLoader.** Compiling the installation once,
+  from an elevated prompt, covers those too. Repeat it after a Blender update:
+
+  ```powershell
+  & "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\bin\python.exe" -m compileall -q -j 8 "C:\Program Files\Blender Foundation\Blender 5.2\5.2\scripts" "C:\Program Files\Blender Foundation\Blender 5.2\5.2\python\lib"
+  ```
+
+- **OpenGL shader workers.** With *Preferences > System > Shader Compilation
+  Method* on Thread, Blender creates one OpenGL context per worker at launch,
+  one after another. Twelve workers cost about 0.3s more than one. The Vulkan
+  backend does not pay this at all.
 
 ## Policies
 
