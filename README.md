@@ -12,7 +12,7 @@ A collection of Blender add-ons and scripts for rigging, weight painting, animat
 | [Bweight](Bweight) | Paint | Keyboard-driven weight smooth/sharpen/grow/shrink + scoped auto-normalize |
 | [Cursor Orbit](cursor_orbit) | 3D View | Header toggle that orbits the viewport around the 3D cursor |
 | [Cyclic Animation Baker](cyclic%20animation) | Animation | Bake cyclic animation with BPM-driven variable playback speed |
-| [Gizmo Plus](gizmo_plus) | 3D View | Keeps the transform gizmo on screen when its object is off-view |
+| [Gizmo Plus](gizmo_plus) | 3D View | Drag the transform gizmo out along an edge or surface, as in ZBrush, and keep it on screen when its object is off-view |
 | [Guard Edit Mode for MACHIN3tools](Guard%20Edit%20Mode%20for%20MACHIN3tools) | System | Blocks Edit Mode on meshes over a vertex threshold |
 | [HDRi Maker](hdri_maker) | 3D View | Browse and apply HDRIs with world controls |
 | [Open Console on Startup](Open_console_on_startup.py) | System | Opens the system console on the second monitor at startup |
