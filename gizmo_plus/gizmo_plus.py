@@ -1,3 +1,4 @@
+import sys
 import traceback
 from itertools import product
 from math import atan2, cos, degrees, exp, pi, radians, sin
@@ -5,6 +6,7 @@ from math import atan2, cos, degrees, exp, pi, radians, sin
 import bpy
 import gpu
 import numpy as np
+from bpy.app.handlers import persistent
 from bpy_extras.view3d_utils import (location_3d_to_region_2d, region_2d_to_location_3d,
                                      region_2d_to_origin_3d, region_2d_to_vector_3d)
 from gpu_extras.batch import batch_for_shader
@@ -14,9 +16,9 @@ from mathutils.geometry import intersect_line_line
 bl_info = {
     "name": "Gizmo Plus",
     "author": "WXP",
-    "version": (3, 2, 0),
+    "version": (3, 3, 0),
     "blender": (4, 0, 0),
-    "location": "3D View, Alt+drag with the Move/Rotate/Scale/Transform tools; Gizmo Plus tool in Sculpt Mode",
+    "location": "3D View, Alt+drag with the Move/Rotate/Scale/Transform tools; Ctrl+T in Sculpt Mode",
     "description": "Drag the transform gizmo out along a surface or edge, and keep it on screen when its object is not",
     "category": "3D View",
 }
@@ -269,6 +271,7 @@ SHORT_DRAG_PX = 10.0  # shorter drags line up with the edge or surface instead
 MIN_EDGE_PX = 30.0    # on dense meshes most edges are shorter: only the ones that mean something count
 MAX_CORNERS = 16_000_000  # above this, finding those edges takes too long
 SAVED = "gizmo_plus_previous"
+FRAME = "gizmo_plus_frame"  # where the sculpt gizmo was at an undo step
 
 RING = [Vector((0, 0))] + [Vector((cos(a), sin(a))) * SNAP_PX for a in (i * pi / 4 for i in range(8))]
 
@@ -283,6 +286,66 @@ def is_sculpt_tool(context):
         return False
     tool = context.workspace.tools.from_space_view3d_mode('SCULPT', create=False)
     return tool is not None and tool.idname == SCULPT_TOOL
+
+
+def native(context):
+    """The interface of the NativeSculpt add-on while it does the sculpting, or None. Blender's mesh is empty then."""
+    for name in ('native_sculpt', 'bl_ext.user_default.native_sculpt'):
+        m = sys.modules.get(name + '.gizmo')
+        if m is not None and m.ready(context):
+            return m
+    return None
+
+
+placed = None  # session_uid of the object that the sculpt gizmo was put on
+
+
+def place_sculpt_gizmo(context, matrix):
+    global placed
+    context.scene.cursor.matrix = matrix
+    placed = context.object.session_uid
+
+
+# Undo leaves the 3D cursor alone. So that the gizmo goes back together with the part it moved, the steps around a
+# transform have its place in the scene.
+
+def note_frame(scene):
+    """Returns whether that was news."""
+    now = [x for row in cursor_frame(scene) for x in row]
+    if FRAME in scene and list(scene[FRAME]) == now:
+        return False
+    scene[FRAME] = now
+    return True
+
+
+noted = None
+
+
+@persistent
+def before_undo(*_):
+    global noted
+    noted = list(bpy.context.scene.get(FRAME, ()))
+
+
+@persistent
+def after_undo(*_):
+    scene = bpy.context.scene
+    v = list(scene.get(FRAME, ()))
+    if v and v != noted and bpy.context.mode == 'SCULPT':
+        scene.cursor.matrix = Matrix([v[i:i + 4] for i in range(0, 16, 4)])
+
+
+def free_center(context):
+    """The middle of the visible, unmasked part of the sculpt, or None."""
+    n = native(context)
+    if n:
+        return n.center()
+    ob = context.object
+    co, weight = free_points(ob.data)
+    co = co[weight > 0.5]
+    if not len(co):
+        return None
+    return ob.matrix_world @ Vector(((co.min(axis=0) + co.max(axis=0)) / 2).tolist())
 
 
 def read(items, prop, count, dtype):
@@ -303,6 +366,19 @@ def sculpt_mask(me):
     if mask is None and getattr(me, 'vertex_paint_masks', None):  # Blender 4.0
         mask = read(me.vertex_paint_masks[0].data, 'value', len(me.vertices), np.float32)
     return mask
+
+
+def free_points(me):
+    """All points, and how far each may move: 0 where masked or hidden."""
+    co = read(me.vertices, 'co', len(me.vertices) * 3, np.float32).reshape(-1, 3)
+    weight = np.ones(len(co), np.float32)
+    mask = sculpt_mask(me)
+    if mask is not None:
+        weight -= np.clip(mask, 0, 1)
+    hidden = attribute(me, '.hide_vert', 'POINT', len(co), bool)
+    if hidden is not None:
+        weight[hidden] = 0
+    return co, weight
 
 
 def marked_edges(me):
@@ -444,6 +520,14 @@ class Snapper:
         center = self.cast(xy)
         if not snap:
             return center and Spot(center[0], center[1])
+        for a, b, normal in self.edges(xy, center):
+            co = self.on_edge(xy, a, b)
+            if self.visible(co):
+                return Spot(co, center[1] if center else normal, (a, b))
+        return center and Spot(center[0], center[1])
+
+    def edges(self, xy, center):
+        """(end, end, normal) of the edges near the mouse, nearest first."""
         found, seen, marked = [], set(), set()
         for offset in RING:
             hit = center if not offset.length else self.cast(xy + offset)
@@ -469,11 +553,7 @@ class Snapper:
                 if far <= SNAP_PX:
                     found.append((far, a, b, normal))
         found.sort(key=lambda f: f[0])
-        for _far, a, b, normal in found[:12]:
-            co = self.on_edge(xy, a, b)
-            if self.visible(co):
-                return Spot(co, center[1] if center else normal, (a, b))
-        return center and Spot(center[0], center[1])
+        return [f[1:] for f in found[:12]]
 
     def on_edge(self, xy, a, b):
         pa, pb = self.project(a), self.project(b)
@@ -489,6 +569,30 @@ class Snapper:
             return a.copy()
         d = b - a
         return a + d * min(max((points[1] - a).dot(d) / max(d.length_squared, 1e-20), 0), 1)
+
+
+class NativeSnapper(Snapper):
+    """The same on the sculpt of NativeSculpt, which finds the edges itself."""
+
+    def __init__(self, context, api):
+        self.region, self.rv3d = context.region, context.region_data
+        self.picker = api.Picker(context)
+
+    def free(self):
+        pass
+
+    def cast(self, xy):
+        return self.picker.cast(xy)
+
+    def visible(self, co):
+        return True  # it only finds visible ones
+
+    def edges(self, xy, center):
+        ends = self.picker.edge(xy, SNAP_PX, MIN_EDGE_PX)
+        if ends is None:
+            return []
+        hit = center or next((h for h in (self.cast(xy + offset) for offset in RING) if h), None)
+        return [(*ends, hit[1])] if hit else []
 
 
 def make_frame(spot, end, view_right, view_back):
@@ -562,7 +666,8 @@ class GIZMOPLUS_OT_drag_out(bpy.types.Operator):
         r = context.region
         # The drag is recognized a little late: begin where the button went down.
         self.first = Vector((event.mouse_prev_press_x - r.x, event.mouse_prev_press_y - r.y))
-        self.snapper = Snapper(context)
+        api = native(context) if self.sculpt else None
+        self.snapper = NativeSnapper(context, api) if api else Snapper(context)
         self.start = self.snapper.find(self.first, not event.ctrl)
         if self.start is None:
             self.snapper.free()
@@ -597,9 +702,11 @@ class GIZMOPLUS_OT_drag_out(bpy.types.Operator):
         elif event.type == self.button and event.value == 'RELEASE':
             self.update(context, event)
             self.close(context)
-            if not self.sculpt:  # the sculpt tool always follows the cursor
+            if self.sculpt:  # the sculpt tool always follows the cursor
+                place_sculpt_gizmo(context, self.frame)
+            else:
                 use_cursor(context.scene)
-            context.scene.cursor.matrix = self.frame
+                context.scene.cursor.matrix = self.frame
             return {'FINISHED'}
         elif event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             self.close(context)
@@ -674,15 +781,10 @@ class SculptMove:
 
     def __init__(self, ob, pivot):
         self.ob, me = ob, ob.data
-        self.all = read(me.vertices, 'co', len(me.vertices) * 3, np.float32).reshape(-1, 3)
-        weight = np.ones(len(self.all), np.float32)
-        mask = sculpt_mask(me)
-        if mask is not None:
-            weight -= np.clip(mask, 0, 1)
-        hidden = attribute(me, '.hide_vert', 'POINT', len(me.vertices), bool)
-        if hidden is not None:
-            weight[hidden] = 0
+        self.all, weight = free_points(me)
         self.index = np.flatnonzero(weight > 0)
+        self.any = len(self.index) > 0
+        self.changed = False
         self.weight = weight[self.index, None]
         self.co = self.all[self.index]
         # With symmetry on, points across the mirror plane get the mirrored transform.
@@ -692,6 +794,10 @@ class SculptMove:
         self.middle = [np.abs(self.co[:, i]) < 2e-5 for i in self.axes]
 
     def apply(self, world):
+        if not self.changed:
+            # Blender cannot undo from here to one of its brush strokes, only to a step of this kind.
+            bpy.ops.ed.undo_push(message="Before Gizmo Plus Transform")
+            self.changed = True
         m = self.ob.matrix_world.inverted() @ world @ self.ob.matrix_world
         by = np.empty_like(self.co)
         for sides in product((False, True), repeat=len(self.axes)):
@@ -714,12 +820,18 @@ class SculptMove:
         me.vertices.foreach_set('co', co.ravel())
         me.update()
 
+    def end(self, cancel=False):
+        if cancel and self.changed:
+            self.write(self.all)
+        elif self.changed:
+            bpy.ops.ed.undo_push(message="Gizmo Plus Transform")
+
 
 class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
     bl_idname = "gizmo_plus.sculpt_transform"
     bl_label = "Gizmo Plus Transform"
     bl_description = "Transform the visible, unmasked part of the sculpt. Ctrl: steps"
-    bl_options = {'UNDO', 'INTERNAL'}
+    bl_options = {'INTERNAL'}  # the undo steps are made by what moves the points
 
     kind: bpy.props.EnumProperty(items=[('MOVE', "Move", ""), ('ROTATE', "Rotate", ""), ('SCALE', "Scale", "")])
     axis: bpy.props.IntProperty(default=-1, min=-1, max=2)
@@ -729,7 +841,8 @@ class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
         return is_sculpt_tool(context) and context.region_data is not None
 
     def invoke(self, context, event):
-        why = why_not_sculpt(context.object)
+        api = native(context)
+        why = None if api else why_not_sculpt(context.object)
         if why:
             self.report({'WARNING'}, why)
             return {'CANCELLED'}
@@ -739,8 +852,17 @@ class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
         self.pivot = self.frame.translation.copy()
         self.shown = manipulator_position(self.region, self.rv3d, self.pivot)[0]  # the gizmo may be pinned to the edge
         self.center = location_3d_to_region_2d(self.region, self.rv3d, self.shown)
-        self.move = SculptMove(context.object, self.pivot)
-        if self.center is None or not len(self.move.index):
+        if self.center is None:
+            return {'CANCELLED'}
+        news = note_frame(context.scene)
+        try:
+            if news and api:
+                api.push("Place Gizmo")
+            self.move = api.Transform(context, self.pivot) if api else SculptMove(context.object, self.pivot)
+        except (RuntimeError, MemoryError) as e:
+            self.report({'WARNING'}, str(e) or "Not enough memory")
+            return {'CANCELLED'}
+        if not self.move.any:
             self.report({'WARNING'}, "Everything is masked or hidden")
             return {'CANCELLED'}
         self.first = self.mouse(event)
@@ -796,10 +918,7 @@ class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
     def modal(self, context, event):
         if event.type in {'MOUSEMOVE', 'LEFT_CTRL', 'RIGHT_CTRL'}:
             world, text = self.world(self.mouse(event), event.ctrl)
-            if not self.changed:
-                # Blender cannot undo from here to one of its brush strokes, only to a step of this kind.
-                bpy.ops.ed.undo_push(message="Before Gizmo Plus Transform")
-                self.changed = True
+            self.changed = True
             self.move.apply(world)
             if self.kind != 'SCALE':  # the gizmo stays with the part it moves
                 context.scene.cursor.matrix = world @ self.frame
@@ -807,6 +926,9 @@ class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
             context.area.tag_redraw()
         elif event.type == 'LEFTMOUSE' and event.value == 'RELEASE':
             context.area.header_text_set(None)
+            if self.changed:
+                note_frame(context.scene)
+            self.move.end(not self.changed)
             return {'FINISHED'} if self.changed else {'CANCELLED'}
         elif event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             self.cancel(context)
@@ -814,12 +936,63 @@ class GIZMOPLUS_OT_sculpt_transform(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def cancel(self, context):
+        self.move.end(True)
         if self.changed:
-            self.move.write(self.move.all)
             context.scene.cursor.matrix = self.saved
         if context.area:
             context.area.header_text_set(None)
             context.area.tag_redraw()
+
+
+class GIZMOPLUS_OT_sculpt_center(bpy.types.Operator):
+    bl_idname = "gizmo_plus.sculpt_center"
+    bl_label = "Center on Unmasked"
+    bl_description = "Put the gizmo in the middle of the visible, unmasked part of the sculpt"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'SCULPT' and context.object is not None
+
+    def execute(self, context):
+        co = free_center(context)
+        if co is None:
+            self.report({'INFO'}, "Everything is masked or hidden")
+            return {'CANCELLED'}
+        frame = cursor_frame(context.scene)
+        frame.translation = co
+        place_sculpt_gizmo(context, frame)
+        return {'FINISHED'}
+
+
+class GIZMOPLUS_OT_sculpt_toggle(bpy.types.Operator):
+    bl_idname = "gizmo_plus.sculpt_toggle"
+    bl_label = "Toggle Gizmo"
+    bl_description = "Switch between the Gizmo Plus tool and the tool used before it"
+    before = "builtin.brush"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'SCULPT' and context.area is not None and context.area.type == 'VIEW_3D'
+
+    def execute(self, context):
+        cls = GIZMOPLUS_OT_sculpt_toggle
+        n = native(context)
+        if n:
+            n.rest()
+        if is_sculpt_tool(context):
+            if bpy.ops.wm.tool_set_by_id(name=cls.before) != {'FINISHED'}:
+                bpy.ops.wm.tool_set_by_id(name="builtin.brush")
+            return {'FINISHED'}
+        tool = context.workspace.tools.from_space_view3d_mode('SCULPT', create=False)
+        cls.before = tool.idname if tool else "builtin.brush"
+        bpy.ops.wm.tool_set_by_id(name=SCULPT_TOOL)
+        # The first time on an object the 3D cursor is anywhere. Later the gizmo stays where it was put.
+        if placed != context.object.session_uid:
+            co = free_center(context)
+            if co is not None:
+                turn = context.object.matrix_world.to_quaternion().to_matrix().to_4x4()
+                place_sculpt_gizmo(context, Matrix.Translation(co) @ turn)
+        return {'FINISHED'}
 
 
 class GIZMOPLUS_GGT_sculpt(bpy.types.GizmoGroup):
@@ -877,7 +1050,7 @@ class GizmoPlusSculptTool(bpy.types.WorkSpaceTool):
     bl_idname = SCULPT_TOOL
     bl_label = "Gizmo Plus"
     bl_description = ("Drag on the sculpt to pull the gizmo out along a new axis, then move, rotate or scale "
-                      "the unmasked part from there.\nDrag beside the sculpt to rotate the view")
+                      "the unmasked part from there.\nDrag beside the sculpt to rotate the view. Ctrl+T: on and off")
     bl_icon = "ops.transform.transform"
     bl_keymap = (
         ("gizmo_plus.drag_out", {"type": 'LEFTMOUSE', "value": 'CLICK_DRAG', "any": True}, None),
@@ -887,11 +1060,14 @@ class GizmoPlusSculptTool(bpy.types.WorkSpaceTool):
         why = why_not_sculpt(context.object) if context.object else None
         if why:
             layout.label(text=why, icon='INFO')
+        layout.operator("gizmo_plus.sculpt_center", icon='PIVOT_BOUNDBOX')
 
 
 # --- Registration ------------------------------------------------------------
 
-CLASSES = (GIZMOPLUS_GGT_manipulator, GIZMOPLUS_OT_drag_out, GIZMOPLUS_OT_sculpt_transform, GIZMOPLUS_GGT_sculpt)
+CLASSES = (GIZMOPLUS_GGT_manipulator, GIZMOPLUS_OT_drag_out, GIZMOPLUS_OT_sculpt_transform, GIZMOPLUS_OT_sculpt_center,
+           GIZMOPLUS_OT_sculpt_toggle, GIZMOPLUS_GGT_sculpt)
+UNDO_HANDLERS = (("undo_pre", before_undo), ("redo_pre", before_undo), ("undo_post", after_undo), ("redo_post", after_undo))
 keys = []
 
 
@@ -903,11 +1079,15 @@ def register():
     draw_handle = bpy.types.SpaceView3D.draw_handler_add(
         draw_leader_line, (), 'WINDOW', 'POST_PIXEL'
     )
+    for handlers, fn in UNDO_HANDLERS:
+        getattr(bpy.app.handlers, handlers).append(fn)
     kc = bpy.context.window_manager.keyconfigs.addon
     if kc:
         km = kc.keymaps.new("3D View", space_type='VIEW_3D')
         for ctrl in (False, True):
             keys.append((km, km.keymap_items.new("gizmo_plus.drag_out", 'LEFTMOUSE', 'CLICK_DRAG', alt=True, ctrl=ctrl)))
+        km = kc.keymaps.new("Sculpt", space_type='EMPTY')
+        keys.append((km, km.keymap_items.new("gizmo_plus.sculpt_toggle", 'T', 'PRESS', ctrl=True)))
 
 
 def unregister():
@@ -915,6 +1095,8 @@ def unregister():
     for km, k in keys:
         km.keymap_items.remove(k)
     keys.clear()
+    for handlers, fn in UNDO_HANDLERS:
+        getattr(bpy.app.handlers, handlers).remove(fn)
     if draw_handle is not None:
         bpy.types.SpaceView3D.draw_handler_remove(draw_handle, 'WINDOW')
         draw_handle = None
